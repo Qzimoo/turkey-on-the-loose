@@ -1,0 +1,2092 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turkey on the Loose: a Thanksgiving chase</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d130b; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #game { display: block; touch-action: none; user-select: none; -webkit-user-select: none; cursor: default; }
+  /* Read aloud, never shown: the status line a screen reader announces. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Turkey on the Loose: a turkey outruns the farmer. Arrow keys or W and S switch lanes, Space jumps, P pauses."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* =========================================================================================
+   TURKEY ON THE LOOSE  -  a Thanksgiving chase
+
+   One page, one canvas, one classic script: no library, no file besides this one, no network
+   request. The turkey runs right on its own across three lanes of a farm road; the player
+   switches lanes and jumps, the farmer follows, and the first of the two to give up ends the run.
+
+   The script is one file by design, laid out top to bottom in the order the game is built:
+
+     0. small helpers          6. background (sky, hills, trees, buildings, field)
+     1. canvas and scaling     7. the run: state and simulation
+     2. type                   8. particles and score popups
+     3. sound (WebAudio)       9. HUD
+     4. sprites (drawn once)  10. screens: title, pause, result, buttons
+     5. characters            11. render, 12. input, 13. loop and the window.TurkeyGame hook
+   ========================================================================================= */
+
+// ------------------------------------------------------------------ 0. small helpers
+const TAU = Math.PI * 2;
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+/** A 0..1 step with a soft start and end. */
+const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+/** A 0..1 step that overshoots a little, for things popping in. */
+const pop = (t) => { t = clamp(t, 0, 1); const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+
+/** A steady 0..1 value for a whole number: the same number always gives the same value. */
+function hash01(n) {
+  let x = Math.imul(n | 0, 0x27d4eb2d) ^ 0x9e3779b9;
+  x = Math.imul(x ^ (x >>> 15), 0x85ebca6b);
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
+  x ^= x >>> 16;
+  return (x >>> 0) / 4294967296;
+}
+
+/** A small seeded generator (mulberry32): the same seed plays the same run. */
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Draws one value from a table of [value, share] rows, the shares adding up to 1. */
+function weighted(rng, table) {
+  let roll = rng();
+  for (const row of table) {
+    if (roll < row[1]) return row[0];
+    roll -= row[1];
+  }
+  return table[table.length - 1][0];
+}
+
+// Path builders: each starts a path on context c, and paint() fills and outlines it.
+function rr(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+function ell(c, x, y, rx, ry, rot) { c.beginPath(); c.ellipse(x, y, rx, ry, rot || 0, 0, TAU); }
+function poly(c, pts) {
+  c.beginPath();
+  c.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0], pts[i][1]);
+  c.closePath();
+}
+/** Fills the current path, then outlines it. Either may be left out. */
+function paint(c, fill, line, lw) {
+  if (fill) { c.fillStyle = fill; c.fill(); }
+  if (line) { c.strokeStyle = line; c.lineWidth = lw || 3; c.lineJoin = 'round'; c.stroke(); }
+}
+/** A limb or a stem: a curved stroke with a dark outline under it. */
+function limb(c, x1, y1, x2, y2, cx, cy, width, color, line) {
+  c.lineCap = 'round';
+  c.beginPath();
+  c.moveTo(x1, y1);
+  c.quadraticCurveTo(cx, cy, x2, y2);
+  if (line) { c.strokeStyle = line; c.lineWidth = width + 5; c.stroke(); }
+  c.strokeStyle = color;
+  c.lineWidth = width;
+  c.stroke();
+}
+/** Several circles as one blob: outlined once around the outside, never where they overlap. */
+function blobs(c, list, fill, line, lw) {
+  c.beginPath();
+  for (const b of list) { c.moveTo(b[0] + b[2], b[1]); c.arc(b[0], b[1], b[2], 0, TAU); }
+  c.strokeStyle = line; c.lineWidth = (lw || 3) * 2; c.stroke();
+  c.fillStyle = fill; c.fill();
+}
+
+// ------------------------------------------------------------------ 1. canvas and scaling
+/** The game is drawn at this size and only ever scaled as a whole, so every window size plays the same. */
+const W = 1280;
+const H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const view = { scale: 1 };
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const css = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.round(W * css) + 'px';
+  canvas.style.height = Math.round(H * css) + 'px';
+  canvas.width = Math.max(1, Math.round(W * css * dpr));
+  canvas.height = Math.max(1, Math.round(H * css * dpr));
+  view.scale = canvas.width / W;
+}
+
+// ------------------------------------------------------------------ 2. type
+/** System fonts only: nothing is loaded for type. Noto Sans Black on Linux, Arial Black elsewhere. */
+const FONT_DISPLAY = '"Noto Sans", "Arial Black", "Segoe UI", Verdana, sans-serif';
+const FONT_BODY = '"Noto Sans", "Segoe UI", "Trebuchet MS", Verdana, sans-serif';
+const INK = '#2a1408';
+
+/**
+ * Writes one line of type. o: align, weight, family, baseline, outline and its lineWidth, a shadow
+ * colour, and maxW to shrink the line until it fits that width.
+ */
+function label(c, str, x, y, size, color, o) {
+  o = o || {};
+  if (o.maxW) while (size > 8 && measure(c, str, size, o.weight || 700, o.family) > o.maxW) size -= 1;
+  c.font = (o.weight || 700) + ' ' + size + 'px ' + (o.family || FONT_BODY);
+  c.textAlign = o.align || 'center';
+  c.textBaseline = o.baseline || 'middle';
+  if (o.alpha !== undefined) c.globalAlpha = o.alpha;
+  if (o.shadow) { c.fillStyle = o.shadow; c.fillText(str, x + size * 0.07, y + size * 0.09); }
+  if (o.outline) {
+    c.lineJoin = 'round';
+    c.lineWidth = o.lineWidth || Math.max(2, size * 0.16);
+    c.strokeStyle = o.outline;
+    c.strokeText(str, x, y);
+  }
+  c.fillStyle = color;
+  c.fillText(str, x, y);
+  if (o.alpha !== undefined) c.globalAlpha = 1;
+}
+function measure(c, str, size, weight, family) {
+  c.font = (weight || 700) + ' ' + size + 'px ' + (family || FONT_BODY);
+  return c.measureText(str).width;
+}
+
+/** Tells a screen reader what happened; the status line is never shown. */
+const statusLine = document.getElementById('status');
+function announce(str) { if (statusLine) statusLine.textContent = str; }
+
+// ------------------------------------------------------------------ 3. sound
+/** Everything the game plays is synthesized here with WebAudio: no audio file, and it can be muted. */
+const Sound = (() => {
+  const KEY = 'turkey-on-the-loose.muted';
+  let ac = null, master = null, sfxBus = null, musicBus = null;
+  let muted = false;
+  try { muted = localStorage.getItem(KEY) === '1'; } catch (e) { muted = false; }
+
+  /** Browsers let audio start only from a key press or a click: call this from each of those. */
+  function unlock() {
+    if (!ac) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        ac = new AC();
+        master = ac.createGain();
+        master.gain.value = muted ? 0 : 1;
+        master.connect(ac.destination);
+        sfxBus = ac.createGain();
+        sfxBus.gain.value = 0.5;
+        sfxBus.connect(master);
+        musicBus = ac.createGain();
+        musicBus.gain.value = 0.2;
+        musicBus.connect(master);
+      } catch (e) {
+        ac = null;
+        return;
+      }
+      startMusic();
+    }
+    if (ac.state === 'suspended') ac.resume().catch(() => {});
+  }
+
+  /** One oscillator note. o: type, to (a pitch to glide to), vol, when (a time, in seconds), at (seconds from now), bus, attack. */
+  function tone(freq, dur, o) {
+    if (!ac) return;
+    o = o || {};
+    const t0 = o.when !== undefined ? o.when : ac.currentTime + (o.at || 0);
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = o.type || 'square';
+    osc.frequency.setValueAtTime(freq, t0);
+    if (o.to) osc.frequency.exponentialRampToValueAtTime(Math.max(20, o.to), t0 + dur);
+    gain.gain.setValueAtTime(0.0001, t0);
+    gain.gain.exponentialRampToValueAtTime(o.vol === undefined ? 0.2 : o.vol, t0 + (o.attack || 0.006));
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(gain);
+    gain.connect(o.bus || sfxBus);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.03);
+  }
+
+  /** A burst of filtered noise: thumps, whooshes, drums. o: vol, when, at, bus, filter, to, type, q. */
+  function noise(dur, o) {
+    if (!ac) return;
+    o = o || {};
+    const t0 = o.when !== undefined ? o.when : ac.currentTime + (o.at || 0);
+    const length = Math.max(1, Math.floor(ac.sampleRate * dur));
+    const buffer = ac.createBuffer(1, length, ac.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+    const src = ac.createBufferSource();
+    src.buffer = buffer;
+    const filter = ac.createBiquadFilter();
+    filter.type = o.type || 'lowpass';
+    filter.frequency.setValueAtTime(o.filter || 2000, t0);
+    if (o.to) filter.frequency.exponentialRampToValueAtTime(Math.max(40, o.to), t0 + dur);
+    filter.Q.value = o.q || 0.8;
+    const gain = ac.createGain();
+    gain.gain.setValueAtTime(o.vol === undefined ? 0.3 : o.vol, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(o.bus || sfxBus);
+    src.start(t0);
+    src.stop(t0 + dur + 0.03);
+  }
+
+  // ---- sound effects
+  function jump() { tone(300, 0.16, { to: 760, type: 'square', vol: 0.12 }); }
+  function land() { noise(0.07, { vol: 0.16, filter: 500 }); }
+  function whoosh() { noise(0.13, { vol: 0.16, type: 'bandpass', filter: 1500, to: 420, q: 1.2 }); }
+  function collect(chain) {
+    const base = 740 * Math.pow(1.0595, Math.min(chain, 8));
+    tone(base, 0.08, { type: 'triangle', vol: 0.3 });
+    tone(base * 1.5, 0.14, { type: 'triangle', vol: 0.26, at: 0.07 });
+  }
+  function dodge(combo) { tone(520 + combo * 70, 0.07, { type: 'triangle', vol: 0.1 }); }
+  function hit() {
+    noise(0.28, { vol: 0.5, filter: 1100, to: 200 });
+    tone(150, 0.3, { to: 48, type: 'sine', vol: 0.5 });
+    tone(220, 0.16, { to: 90, type: 'square', vol: 0.12 });
+  }
+  function warn() {
+    tone(1760, 0.09, { type: 'triangle', vol: 0.14 });
+    tone(1760, 0.09, { type: 'triangle', vol: 0.14, at: 0.13 });
+  }
+  function thud() { noise(0.2, { vol: 0.5, filter: 320 }); tone(110, 0.24, { to: 40, type: 'sine', vol: 0.55 }); }
+  function heartbeat() {
+    tone(78, 0.11, { to: 44, type: 'sine', vol: 0.5 });
+    tone(70, 0.13, { to: 40, type: 'sine', vol: 0.42, at: 0.17 });
+  }
+  function click() { tone(660, 0.05, { type: 'square', vol: 0.07 }); }
+  function start() { [523, 659, 784].forEach((f, i) => tone(f, 0.12, { type: 'triangle', vol: 0.22, at: i * 0.08 })); }
+  function caught() {
+    // a sad trombone: three notes sliding down, then a long last one
+    [233, 220, 208].forEach((f, i) => tone(f, 0.3, { to: f * 0.93, type: 'sawtooth', vol: 0.12, at: 0.25 + i * 0.36 }));
+    tone(185, 0.9, { to: 160, type: 'sawtooth', vol: 0.12, at: 1.33 });
+  }
+  function escaped() {
+    // a short fanfare
+    [523, 659, 784, 1047, 784, 1047, 1319].forEach((f, i) => tone(f, i < 4 ? 0.13 : 0.42, { type: 'square', vol: 0.12, at: i * 0.13 }));
+    [1047, 1319, 1568, 2093].forEach((f, i) => tone(f, 0.5, { type: 'triangle', vol: 0.14, at: 0.95 + i * 0.06 }));
+  }
+
+  // ---- music: a hoedown loop scheduled a little ahead of the clock
+  const N = { A2: 110, D2: 73.42, E2: 82.41, Fs2: 92.5, E3: 164.81, A3: 220, Cs4: 277.18, E4: 329.63, Fs4: 369.99, A4: 440, B4: 493.88, Cs5: 554.37, E5: 659.25, Fs5: 739.99, A5: 880 };
+  const MELODY = [N.E5, 0, N.Cs5, 0, N.A4, 0, N.B4, N.Cs5, N.E5, 0, N.E5, N.Fs5, N.E5, 0, N.Cs5, 0, N.B4, 0, N.Cs5, N.B4, N.A4, 0, N.Fs4, 0, N.A4, 0, 0, N.E4, N.Fs4, N.A4, N.B4, N.Cs5,
+    N.E5, 0, N.Cs5, 0, N.A4, 0, N.B4, N.Cs5, N.Fs5, 0, N.E5, 0, N.Cs5, 0, N.A5, 0, N.B4, N.A4, N.B4, N.Cs5, N.E5, 0, N.Fs5, N.E5, N.A4, 0, 0, 0, 0, 0, 0, 0];
+  const BASS = [N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.Fs2, N.Cs4, N.Fs4, N.Cs4, N.D2, N.A3, N.D2, N.A3,
+    N.E2, N.B4 / 4, N.E3, N.B4 / 4, N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.A2, N.E3, N.A3, N.E3, N.D2, N.A3, N.D2, N.A3,
+    N.E2, N.B4 / 4, N.E3, N.B4 / 4, N.A2, N.A3, N.A2, N.A3, N.A2, 0, N.E3, 0, N.A2, 0, 0, 0];
+  const STEP = 60 / 138 / 2;           // one eighth note at 138 beats a minute
+  let step = 0, nextTime = 0, danger = false;
+
+  function playStep(i, when) {
+    const inBar = i % 8;
+    if (MELODY[i]) tone(MELODY[i], STEP * 0.92, { type: 'square', vol: 0.055, when, bus: musicBus });
+    if (BASS[i]) tone(BASS[i], STEP * 0.8, { type: 'triangle', vol: 0.2, when, bus: musicBus });
+    if (inBar === 0 || inBar === 4) tone(70, 0.1, { to: 42, type: 'sine', vol: 0.4, when, bus: musicBus });
+    if (inBar === 2 || inBar === 6 || (danger && inBar % 2 === 1)) noise(0.045, { vol: danger ? 0.1 : 0.07, type: 'highpass', filter: 5200, when, bus: musicBus });
+  }
+  function schedule() {
+    if (!ac) return;
+    while (nextTime < ac.currentTime + 0.35) {
+      playStep(step, nextTime);
+      step = (step + 1) % MELODY.length;
+      nextTime += STEP;
+    }
+  }
+  function startMusic() {
+    nextTime = ac.currentTime + 0.15;
+    window.setInterval(schedule, 90);
+  }
+
+  return {
+    unlock,
+    jump, land, whoosh, collect, dodge, hit, warn, thud, heartbeat, click, start, caught, escaped,
+    /** The drum hurries while the farmer is close. */
+    setDanger(on) { danger = on; },
+    isMuted() { return muted; },
+    setMuted(on) {
+      muted = !!on;
+      if (master) master.gain.value = muted ? 0 : 1;
+      try { localStorage.setItem(KEY, muted ? '1' : '0'); } catch (e) { /* storage may be refused: sound still toggles */ }
+    },
+    toggleMuted() { this.setMuted(!muted); },
+  };
+})();
+
+// ------------------------------------------------------------------ 4. sprites
+/** Things that never change are drawn once, at twice their size, and blitted from then on. */
+const spriteCache = new Map();
+function sprite(key, w, h, paintIt) {
+  let img = spriteCache.get(key);
+  if (!img) {
+    img = document.createElement('canvas');
+    img.width = Math.ceil(w * 2);
+    img.height = Math.ceil(h * 2);
+    const g = img.getContext('2d');
+    g.scale(2, 2);
+    g.translate(w / 2, h);            // draw from the bottom middle, as the sprite stands on the ground
+    g.lineJoin = 'round';
+    paintIt(g);
+    spriteCache.set(key, img);
+  }
+  return img;
+}
+/** Puts a sprite's bottom middle at (x, y). */
+function blit(img, x, y, s) {
+  const w = (img.width / 2) * s, h = (img.height / 2) * s;
+  ctx.drawImage(img, x - w / 2, y - h, w, h);
+}
+
+function barnSprite() {
+  return sprite('barn', 270, 256, (g) => {
+    const O = '#571b10';
+    rr(g, -112, -132, 224, 132, 4); paint(g, '#c9462f', O, 3);
+    g.fillStyle = '#f7ead0'; g.fillRect(-112, -132, 224, 7); g.fillRect(-112, -8, 224, 8);
+    poly(g, [[-126, -128], [-126, -152], [-64, -206], [64, -206], [126, -152], [126, -128]]); paint(g, '#7c2d20', O, 3);
+    g.strokeStyle = '#f7ead0'; g.lineWidth = 5; g.beginPath(); g.moveTo(-70, -208); g.lineTo(70, -208); g.stroke();
+    rr(g, -24, -128, 48, 32, 3); paint(g, '#3c1a0f', '#f7ead0', 3);
+    g.strokeStyle = '#f7ead0'; g.lineWidth = 3; g.beginPath(); g.moveTo(-22, -126); g.lineTo(22, -98); g.moveTo(22, -126); g.lineTo(-22, -98); g.stroke();
+    rr(g, -42, -90, 84, 90, 3); paint(g, '#8e2a1c', '#f7ead0', 4);
+    g.strokeStyle = '#f7ead0'; g.lineWidth = 6; g.beginPath(); g.moveTo(-38, -86); g.lineTo(38, -4); g.moveTo(38, -86); g.lineTo(-38, -4); g.stroke();
+    rr(g, -14, -232, 28, 26, 3); paint(g, '#f7ead0', O, 3);
+    poly(g, [[-20, -230], [0, -248], [20, -230]]); paint(g, '#7c2d20', O, 3);
+  });
+}
+function siloSprite() {
+  return sprite('silo', 96, 250, (g) => {
+    const O = '#414853';
+    rr(g, -30, -200, 60, 200, 6); paint(g, '#c2c9d2', O, 3);
+    g.beginPath(); g.arc(0, -200, 30, Math.PI, 0); g.closePath(); paint(g, '#98a2ae', O, 3);
+    g.strokeStyle = 'rgba(80,90,105,0.6)'; g.lineWidth = 2.5; g.beginPath();
+    for (const y of [-160, -120, -80, -40]) { g.moveTo(-29, y); g.lineTo(29, y); }
+    g.stroke();
+    g.fillStyle = 'rgba(255,255,255,0.35)'; g.fillRect(-21, -198, 9, 196);
+  });
+}
+function farmhouseSprite() {
+  return sprite('farmhouse', 300, 240, (g) => {
+    const O = '#5c3a22';
+    rr(g, 56, -212, 28, 70, 3); paint(g, '#9a5342', O, 3);
+    rr(g, -112, -122, 224, 122, 4); paint(g, '#f7e9cb', O, 3);
+    poly(g, [[-130, -118], [0, -200], [130, -118]]); paint(g, '#b2482f', O, 3);
+    g.strokeStyle = '#8a3220'; g.lineWidth = 3; g.beginPath();
+    for (const y of [-136, -156, -176]) { g.moveTo(-96 + (y + 136) * 0.74, y); g.lineTo(96 - (y + 136) * 0.74, y); }
+    g.stroke();
+    rr(g, -24, -72, 48, 72, 4); paint(g, '#7a4a26', O, 3);
+    g.beginPath(); g.arc(14, -36, 3.5, 0, TAU); g.fillStyle = '#f1c453'; g.fill();
+    for (const wx of [-78, 54]) {       // the kitchen windows glow: dinner is being got ready
+      rr(g, wx, -96, 48, 44, 4); paint(g, '#ffd873', O, 3);
+      g.strokeStyle = O; g.lineWidth = 3; g.beginPath(); g.moveTo(wx + 24, -96); g.lineTo(wx + 24, -52); g.moveTo(wx, -74); g.lineTo(wx + 48, -74); g.stroke();
+    }
+  });
+}
+const TREE_COLORS = [['#ef7f2c', '#b4531a'], ['#d8472c', '#9c2a18'], ['#f3b233', '#c07d14'], ['#c9702a', '#8f4716']];
+function treeSprite(variant) {
+  return sprite('tree' + variant, 200, 240, (g) => {
+    const colors = TREE_COLORS[variant % TREE_COLORS.length];
+    const O = '#5a2c12';
+    poly(g, [[-14, 0], [-8, -100], [8, -100], [16, 0]]); paint(g, '#6f4726', O, 3);
+    const crown = [[0, -150, 64], [-52, -118, 44], [52, -120, 46], [-22, -192, 42], [30, -188, 40]];
+    blobs(g, crown, colors[0], O, 3);
+    g.save();
+    g.beginPath();
+    for (const b of crown) { g.moveTo(b[0] + b[2], b[1]); g.arc(b[0], b[1], b[2], 0, TAU); }
+    g.clip();
+    g.globalAlpha = 0.5; g.fillStyle = colors[1]; g.beginPath(); g.arc(-6, -92, 86, 0, TAU); g.fill();
+    g.globalAlpha = 0.45; g.fillStyle = '#fff3c0'; g.beginPath(); g.arc(34, -198, 40, 0, TAU); g.fill();
+    g.restore();
+  });
+}
+function pineSprite() {
+  return sprite('pine', 140, 240, (g) => {
+    const O = '#17402c';
+    rr(g, -8, -60, 16, 60, 3); paint(g, '#5c3a1e', O, 2.5);
+    for (const tier of [[-40, 66, -128], [-96, 52, -176], [-146, 38, -226]]) {
+      poly(g, [[-tier[1], tier[0]], [tier[1], tier[0]], [0, tier[2]]]); paint(g, '#2f7d52', O, 3);
+      poly(g, [[-tier[1], tier[0]], [0, tier[0]], [0, tier[2]]]); g.fillStyle = '#256843'; g.fill();
+    }
+  });
+}
+function scarecrowSprite() {
+  return sprite('scarecrow', 100, 184, (g) => {
+    const O = '#4a2c14';
+    rr(g, -4, -150, 8, 150, 3); paint(g, '#8a5a2c', O, 2.5);
+    rr(g, -46, -118, 92, 9, 4); paint(g, '#8a5a2c', O, 2.5);
+    poly(g, [[-26, -112], [26, -112], [34, -50], [-34, -50]]); paint(g, '#7a9a4a', O, 3);
+    rr(g, -8, -82, 16, 14, 2); paint(g, '#b2482f', O, 2);
+    g.beginPath(); g.arc(0, -134, 20, 0, TAU); paint(g, '#e9c76a', O, 3);
+    g.fillStyle = O; g.beginPath(); g.arc(-7, -138, 2.6, 0, TAU); g.arc(7, -138, 2.6, 0, TAU); g.fill();
+    g.strokeStyle = O; g.lineWidth = 2.2; g.beginPath(); g.moveTo(-7, -126); g.lineTo(7, -126); g.stroke();
+    ell(g, 0, -152, 34, 7); paint(g, '#c98d4b', O, 2.5);
+    rr(g, -17, -176, 34, 24, 6); paint(g, '#c98d4b', O, 2.5);
+  });
+}
+function pumpkinSprite() {
+  return sprite('pumpkin', 72, 54, (g) => {
+    const O = '#7a3a08';
+    for (const ring of [[30, '#e8701f'], [22, '#f58a2a'], [11, '#ffa643']]) { ell(g, 0, -22, ring[0], 22); paint(g, ring[1], O, 2.5); }
+    rr(g, -4, -52, 8, 12, 3); paint(g, '#4f7a24', O, 2);
+  });
+}
+function cornstalkSprite() {
+  return sprite('cornstalk', 60, 140, (g) => {
+    const O = '#2f6b1a';
+    g.strokeStyle = '#5a9a32'; g.lineWidth = 6; g.lineCap = 'round'; g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -128); g.stroke();
+    g.strokeStyle = O; g.lineWidth = 2; g.fillStyle = '#6fb03c';
+    for (const leaf of [[-30, 1], [-60, -1], [-90, 1], [-110, -1]]) {
+      g.beginPath(); g.moveTo(0, leaf[0]); g.quadraticCurveTo(leaf[1] * 26, leaf[0] - 6, leaf[1] * 28, leaf[0] - 34);
+      g.quadraticCurveTo(leaf[1] * 10, leaf[0] - 14, 0, leaf[0]); g.closePath(); g.fill(); g.stroke();
+    }
+    g.save(); g.translate(9, -74); g.rotate(0.5); ell(g, 0, 0, 6, 16); paint(g, '#f3c93a', O, 2); g.restore();
+    g.strokeStyle = '#c98d4b'; g.lineWidth = 2.5; g.beginPath(); g.moveTo(0, -128); g.lineTo(-8, -138); g.moveTo(0, -128); g.lineTo(7, -139); g.stroke();
+  });
+}
+function sunflowerSprite() {
+  return sprite('sunflower', 64, 140, (g) => {
+    const O = '#3a5a18';
+    g.strokeStyle = '#5a9a32'; g.lineWidth = 6; g.lineCap = 'round'; g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -110); g.stroke();
+    ell(g, -13, -70, 14, 7, -0.5); paint(g, '#6fb03c', O, 2);
+    g.fillStyle = '#f7c531';
+    for (let i = 0; i < 12; i++) { g.save(); g.translate(0, -116); g.rotate((i / 12) * TAU); g.beginPath(); g.ellipse(0, -20, 6, 13, 0, 0, TAU); g.fill(); g.restore(); }
+    g.beginPath(); g.arc(0, -116, 13, 0, TAU); paint(g, '#5c3a1e', '#3a2210', 2);
+  });
+}
+function bushSprite() {
+  return sprite('bush', 130, 70, (g) => {
+    blobs(g, [[-36, -22, 24], [0, -34, 30], [38, -22, 24]], '#4f9a3a', '#25571a', 3);
+    g.fillStyle = 'rgba(255,255,190,0.22)'; g.beginPath(); g.arc(8, -44, 14, 0, TAU); g.fill();
+  });
+}
+function cloudSprite(variant) {
+  return sprite('cloud' + variant, 240, 100, (g) => {
+    blobs(g, variant ? [[60, -38, 30], [112, -56, 44], [172, -40, 30]] : [[50, -36, 26], [96, -52, 38], [146, -40, 34], [194, -34, 24]], '#ffffff', '#dceefb', 4);
+    g.fillStyle = 'rgba(190,220,240,0.5)'; rr(g, 34, -30, 172, 16, 8); g.fill();
+  });
+}
+
+// ------------------------------------------------------------------ 5. characters
+const OUTLINE = '#3a2010';
+
+/**
+ * The turkey, standing on (x, y) and facing right, s times its size (about 100 by 115 at s = 1).
+ * pose: phase (leg cycle), air (0 on the ground, 1 in the air), flap (wing beat), tilt, mood
+ * (run, scared, hurt, dizzy or happy), kick (legs kicking while carried), hidden (a blink frame).
+ */
+function drawTurkey(x, y, s, pose) {
+  if (pose.hidden) return;
+  const air = pose.air || 0;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s * (pose.stretch || 1));
+  ctx.rotate(pose.tilt || 0);
+  ctx.lineJoin = 'round';
+
+  // legs: a running scissor on the ground, tucked up in the air, kicking when carried
+  for (const side of [0, 1]) {
+    const swing = Math.sin(pose.phase + side * Math.PI);
+    const hipX = side ? 3 : -8;
+    const kick = pose.kick ? Math.sin(game.time * 26 + side * Math.PI) * 14 : 0;
+    const footX = pose.kick ? hipX + 6 + kick : lerp(hipX + swing * 17, hipX + 9 + side * 5, air);
+    const footY = pose.kick ? -10 - Math.abs(kick) * 0.6 : lerp(-Math.max(0, swing) * 9, -20 - side * 5, air);
+    const color = side ? '#f59a22' : '#d87c14';
+    limb(ctx, hipX, -36, footX, footY, hipX + 2, (footY - 36) / 2 + (swing > 0 ? -7 : 5), 7, color, OUTLINE);
+    for (const pass of [0, 1]) {           // three toes forward
+      ctx.strokeStyle = pass ? color : OUTLINE;
+      ctx.lineWidth = pass ? 4.5 : 8.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(footX, footY - 2); ctx.lineTo(footX + 15, footY + 1);
+      ctx.moveTo(footX, footY - 1); ctx.lineTo(footX + 11, footY + 6);
+      ctx.moveTo(footX, footY - 1); ctx.lineTo(footX + 2, footY + 7);
+      ctx.stroke();
+    }
+  }
+
+  // tail: a fan of banded feathers
+  ctx.save();
+  ctx.translate(-26, -62);
+  const a0 = Math.PI * 0.98, a1 = Math.PI * 1.53;
+  const radius = 52 * (1 + air * 0.06);
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, radius, a0, a1); ctx.closePath();
+  paint(ctx, '#7d4a22', OUTLINE, 3);
+  ctx.clip();
+  for (const ring of [[radius - 5, '#4d2c12', 10], [radius - 17, '#f4dba6', 9], [radius - 28, '#e07a2a', 8]]) {
+    ctx.beginPath(); ctx.arc(0, 0, ring[0], a0, a1); ctx.strokeStyle = ring[1]; ctx.lineWidth = ring[2]; ctx.stroke();
+  }
+  ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i <= 6; i++) {
+    const a = a0 + (a1 - a0) * (i / 6);
+    ctx.moveTo(Math.cos(a) * 12, Math.sin(a) * 12); ctx.lineTo(Math.cos(a) * (radius + 2), Math.sin(a) * (radius + 2));
+  }
+  ctx.stroke();
+  ctx.restore();
+
+  // body
+  const body = ctx.createLinearGradient(0, -90, 0, -30);
+  body.addColorStop(0, '#b9702f'); body.addColorStop(1, '#8a4e22');
+  ell(ctx, 0, -60, 35, 28, -0.12); paint(ctx, body, OUTLINE, 3);
+  ell(ctx, 8, -48, 20, 12, -0.1); ctx.fillStyle = 'rgba(255,220,170,0.35)'; ctx.fill();
+
+  // neck and head
+  ctx.beginPath(); ctx.moveTo(20, -84); ctx.quadraticCurveTo(31, -96, 34, -108); ctx.lineTo(47, -104);
+  ctx.quadraticCurveTo(41, -88, 37, -74); ctx.closePath(); paint(ctx, '#b5713a', OUTLINE, 3);
+  ctx.beginPath(); ctx.arc(41, -108, 13, 0, TAU); paint(ctx, '#8f5426', OUTLINE, 3);
+
+  // the eye, by mood
+  const ex = 46, ey = -111;
+  if (pose.mood === 'hurt' || pose.mood === 'dizzy') {
+    ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(ex - 4, ey - 4); ctx.lineTo(ex + 4, ey + 4); ctx.moveTo(ex + 4, ey - 4); ctx.lineTo(ex - 4, ey + 4); ctx.stroke();
+  } else if (pose.mood === 'happy' || pose.blink) {
+    ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2.8; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(ex, ey + 2, 5, Math.PI, TAU); ctx.stroke();
+  } else {
+    const wide = pose.mood === 'scared' ? 1.18 : 1;
+    ctx.beginPath(); ctx.arc(ex, ey, 5.6 * wide, 0, TAU); ctx.fillStyle = '#ffffff'; ctx.fill();
+    ctx.lineWidth = 1.6; ctx.strokeStyle = OUTLINE; ctx.stroke();
+    ctx.beginPath(); ctx.arc(ex + 1.8, ey, (pose.mood === 'scared' ? 2 : 3) * wide, 0, TAU); ctx.fillStyle = '#160b04'; ctx.fill();
+    ctx.beginPath(); ctx.arc(ex + 2.8, ey - 1.4, 1.1, 0, TAU); ctx.fillStyle = '#ffffff'; ctx.fill();
+    ctx.strokeStyle = OUTLINE; ctx.lineWidth = 2.4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(ex - 5, ey - (pose.mood === 'scared' ? 10 : 8)); ctx.lineTo(ex + 5, ey - (pose.mood === 'scared' ? 9.5 : 6.5)); ctx.stroke();
+  }
+
+  // beak, snood and wattle
+  const open = pose.mood === 'scared' || pose.mood === 'dizzy' || pose.mood === 'happy';
+  poly(ctx, [[52, open ? -114 : -112], [67, open ? -108 : -106], [52, open ? -101 : -101]]); paint(ctx, '#f7a823', OUTLINE, 2.5);
+  if (open) poly(ctx, [[52, -101], [64, -104], [52, -96]]); paint(ctx, '#e8890f', OUTLINE, 2.5);
+  ctx.beginPath(); ctx.arc(52, -115, 4.2, 0, TAU); paint(ctx, '#e23b36', OUTLINE, 2);
+  ell(ctx, 48, -97, 4.5, 6); paint(ctx, '#e23b36', OUTLINE, 2);
+
+  // the wing: folded along the body, or spread wide in the air
+  ctx.save();
+  ctx.translate(-6, -68);
+  ctx.rotate(lerp(0.22, -1.05 - (pose.flap || 0) * 0.55, Math.max(air, pose.mood === 'happy' ? 1 : 0)));
+  ctx.beginPath(); ctx.moveTo(-22, 0); ctx.quadraticCurveTo(-8, -13, 24, -3); ctx.quadraticCurveTo(12, 15, -22, 10); ctx.closePath();
+  paint(ctx, '#7a4520', OUTLINE, 3);
+  ctx.fillStyle = '#e9c48f';
+  for (const tip of [[-16, 8], [-5, 10], [6, 10]]) { ctx.beginPath(); ctx.arc(tip[0], tip[1], 3.4, 0, TAU); ctx.fill(); }
+  ctx.restore();
+
+  // a drop of cold sweat when the farmer is at the tail feathers
+  if (pose.mood === 'scared') {
+    ctx.beginPath(); ctx.moveTo(30, -128); ctx.quadraticCurveTo(37, -116, 30, -113); ctx.quadraticCurveTo(23, -116, 30, -128);
+    paint(ctx, '#9adcf7', '#2a7fa8', 2);
+  }
+  ctx.restore();
+}
+
+/**
+ * The farmer, standing on (x, y) and facing right, s times his size (about 130 by 256 at s = 1).
+ * He is drawn in two stages so the turkey he carries can sit between them: 'back' is his far leg
+ * and arm, 'front' everything else. pose: phase (leg cycle), reach (0..1, his fork arm), angry,
+ * shout, carry (0..1, his arm wrapped round a turkey), phase offset.
+ */
+function drawFarmer(x, y, s, pose, stage) {
+  const O = '#241207';
+  const denim = '#3f6cc4', denimDark = '#31579f', shirt = '#cf4636', shirtDark = '#a83a2d', skin = '#f0bd92';
+  const run = pose.phase || 0;
+  ctx.save();
+  ctx.translate(x, y - Math.abs(Math.sin(run)) * 4 * s);
+  ctx.scale(s, s);
+  ctx.lineJoin = 'round';
+
+  const boot = (fx, fy, color) => { rr(ctx, fx - 13, fy - 17, 38, 18, 6); paint(ctx, color, O, 3); };
+
+  if (stage === 'back') {
+    const swing = Math.sin(run + Math.PI);
+    const fx = -8 + swing * 24, fy = -Math.max(0, swing) * 10;
+    limb(ctx, -8, -104, fx, fy - 8, fx - 4, (fy - 104) / 2 + (swing > 0 ? -8 : 6), 20, denimDark, O);
+    boot(fx, fy, '#4a2a12');
+    const handX = -46 + swing * 18, handY = -128;
+    limb(ctx, -20, -162, handX, handY, handX - 6, -146, 16, shirtDark, O);
+    ctx.beginPath(); ctx.arc(handX, handY, 8, 0, TAU); paint(ctx, '#dfa87c', O, 3);
+    ctx.restore();
+    return;
+  }
+
+  // near leg
+  const swing = Math.sin(run);
+  const fx = 8 + swing * 24, fy = -Math.max(0, swing) * 10;
+  limb(ctx, 8, -104, fx, fy - 8, fx + 4, (fy - 104) / 2 + (swing > 0 ? -8 : 6), 21, denim, O);
+  rr(ctx, fx - 14, fy - 34, 30, 9, 3); ctx.fillStyle = '#5a86d6'; ctx.fill();      // rolled cuff
+  boot(fx, fy, '#5a3416');
+
+  // torso: a red plaid shirt under denim overalls
+  rr(ctx, -34, -180, 74, 86, 16); paint(ctx, shirt, O, 3);
+  ctx.save();
+  rr(ctx, -34, -180, 74, 86, 16); ctx.clip();
+  ctx.strokeStyle = 'rgba(90,14,8,0.4)'; ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  for (let i = -34; i < 44; i += 15) { ctx.moveTo(i, -180); ctx.lineTo(i, -94); ctx.moveTo(-34, -180 + i + 34); ctx.lineTo(40, -180 + i + 34); }
+  ctx.stroke();
+  ctx.restore();
+  rr(ctx, -38, -112, 80, 26, 8); paint(ctx, denim, O, 3);
+  rr(ctx, -22, -152, 46, 44, 6); paint(ctx, denim, O, 3);
+  rr(ctx, -15, -140, 32, 18, 4); ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 2; ctx.stroke();    // bib pocket
+  for (const sx of [-14, 14]) {
+    limb(ctx, sx * 1.3, -178, sx, -150, sx * 1.2, -164, 10, denim, O);
+    ctx.beginPath(); ctx.arc(sx, -148, 4.2, 0, TAU); paint(ctx, '#f1c453', '#7a4a10', 2);
+  }
+
+  // the bandana at the neck
+  poly(ctx, [[-10, -180], [28, -180], [10, -158]]); paint(ctx, '#e0463c', O, 3);
+
+  // the head
+  rr(ctx, 4, -192, 20, 16, 4); paint(ctx, skin, O, 3);
+  ctx.beginPath(); ctx.arc(16, -204, 25, 0, TAU); paint(ctx, skin, O, 3);
+  ctx.beginPath(); ctx.arc(16, -204, 25, 0.12 * Math.PI, 0.8 * Math.PI); ctx.closePath(); ctx.fillStyle = '#7a5a3c'; ctx.fill();   // stubble
+  ctx.beginPath(); ctx.arc(-7, -202, 6, 0, TAU); paint(ctx, skin, O, 2.5);                                                       // ear
+  ell(ctx, 40, -198, 8, 6.5); paint(ctx, '#e8ad80', O, 2.5);                                                                     // nose
+  ctx.strokeStyle = '#5c3a1c'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(26, -188); ctx.quadraticCurveTo(40, -183, 50, -190); ctx.stroke();                                  // moustache
+  ctx.beginPath(); ctx.arc(30, -210, 6, 0, TAU); ctx.fillStyle = '#ffffff'; ctx.fill(); ctx.lineWidth = 1.8; ctx.strokeStyle = O; ctx.stroke();
+  ctx.beginPath(); ctx.arc(33, -210, 3, 0, TAU); ctx.fillStyle = '#160b04'; ctx.fill();
+  ctx.strokeStyle = '#3a2210'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(22, pose.angry ? -223 : -219); ctx.lineTo(39, pose.angry ? -216 : -220); ctx.stroke();                // eyebrow
+  if (pose.shout) { ell(ctx, 37, -180, 9, 7); paint(ctx, '#7a1f16', O, 2.5); ctx.fillStyle = '#ffffff'; rr(ctx, 31, -186, 12, 4, 2); ctx.fill(); }
+  else { ctx.strokeStyle = O; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(28, -181); ctx.lineTo(46, -182); ctx.stroke(); }
+
+  // the straw hat
+  ell(ctx, 14, -225, 47, 11); paint(ctx, '#ecc65c', O, 3);
+  rr(ctx, -8, -257, 44, 34, 12); paint(ctx, '#f2d27a', O, 3);
+  ctx.fillStyle = '#7a4a1e'; ctx.fillRect(-8, -236, 44, 9);
+
+  // the near arm: out with the carving fork, or round the turkey he carries
+  const carry = pose.carry || 0;
+  const reach = pose.reach || 0;
+  const handX = lerp(50 + reach * 36 + swing * 6, 84, carry);
+  const handY = lerp(-150 - reach * 30, -124, carry);
+  limb(ctx, 22, -166, handX, handY, (22 + handX) / 2 + 6, (-166 + handY) / 2 - 14, 17, shirt, O);
+  if (carry < 0.5) {
+    // fork: a dark handle, a steel shaft, two long tines
+    ctx.save();
+    ctx.translate(handX, handY);
+    ctx.rotate(-0.72 + reach * 0.12 + swing * 0.05);
+    limb(ctx, -24, 0, 2, 0, -11, 0, 11, '#4a2a12', O);
+    limb(ctx, 0, 0, 78, 0, 39, 0, 7, '#d3dae1', O);
+    for (const ty of [-8, 8]) limb(ctx, 74, ty * 0.3, 108, ty, 92, ty * 0.6, 5, '#e6ecf1', O);
+    ctx.restore();
+  }
+  ctx.beginPath(); ctx.arc(handX, handY, 9.5, 0, TAU); paint(ctx, skin, O, 3);
+  ctx.restore();
+}
+
+// ------------------------------------------------------------------ 6. background
+/** Where the ground meets the sky. */
+const HORIZON = 404;
+/** Pixels a metre of road takes. */
+const PXM = 46;
+/** Metres to run before the woods take the turkey in. */
+const GOAL_M = 1000;
+
+/** Walks the tiles of a scrolling layer: f is how fast it scrolls beside the road (1), tw a tile's width. */
+function tiles(f, tw, scroll, visit) {
+  const s = scroll * f;
+  const first = Math.floor(s / tw) - 1;
+  const count = Math.ceil(W / tw) + 2;
+  for (let k = 0; k <= count; k++) {
+    const i = first + k;
+    visit(i, i * tw - s, tw);
+  }
+}
+/** The distance along the route at which the left edge of a tile reaches the screen's left edge. */
+function tileMetres(i, tw, f) { return (i * tw) / (f * PXM); }
+
+function drawHills(offset, base, a1, l1, a2, l2, color) {
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  for (let x = 0; x <= W + 20; x += 16) {
+    const wx = x + offset;
+    ctx.lineTo(x, base - a1 * Math.sin(wx / l1) - a2 * Math.sin(wx / l2 + 1.7) - a1 * 0.5);
+  }
+  ctx.lineTo(W, H);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+/** Everything behind the road. scroll is how far the road has moved, in pixels. */
+function drawBackground(scroll) {
+  // sky and sun
+  const sky = ctx.createLinearGradient(0, 0, 0, HORIZON + 40);
+  sky.addColorStop(0, '#5fb9ef'); sky.addColorStop(0.55, '#a9dcf6'); sky.addColorStop(1, '#ffefbf');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, HORIZON + 40);
+  const sx = 1086, sy = 220;
+  const glow = ctx.createRadialGradient(sx, sy, 20, sx, sy, 175);
+  glow.addColorStop(0, 'rgba(255,236,150,0.85)'); glow.addColorStop(1, 'rgba(255,236,150,0)');
+  ctx.fillStyle = glow; ctx.fillRect(sx - 175, sy - 175, 350, 350);
+  ctx.beginPath(); ctx.arc(sx, sy, 46, 0, TAU); paint(ctx, '#fff5b8', '#ffd94a', 4);
+
+  // clouds
+  tiles(0.03, 470, scroll + game.time * 7, (i, x) => {
+    blit(cloudSprite(i & 1), x + 120 + hash01(i * 9 + 3) * 200, 190 + hash01(i * 5 + 1) * 120, 0.7 + hash01(i * 3 + 7) * 0.5);
+  });
+
+  // hills, far and near
+  drawHills(scroll * 0.06, HORIZON + 4, 34, 190, 9, 61, '#a6cf8e');
+  drawHills(scroll * 0.13, HORIZON + 12, 20, 131, 7, 47, '#7fb76f');
+
+  // the tree line thins into farm buildings and thickens again into woods near the end of the road
+  const f = 0.3;
+  tiles(f, 150, scroll, (i, x) => {
+    const woods = smooth((tileMetres(i, 150, f) - 540) / 460);
+    if (hash01(i * 7 + 11) > 0.34 + 0.58 * woods) return;
+    const pine = hash01(i * 5 + 3) < woods * 0.75;
+    const img = pine ? pineSprite() : treeSprite(Math.floor(hash01(i * 3 + 1) * TREE_COLORS.length));
+    blit(img, x + 20 + hash01(i * 17 + 4) * 110, HORIZON + 28, 0.6 + hash01(i * 13 + 2) * 0.36);
+  });
+  tiles(f, 640, scroll, (i, x) => {
+    const roll = hash01(i * 23 + 9);
+    let img = null;
+    if (i === 2) img = barnSprite();                         // the barn every run starts beside
+    else if (i === 1) img = scarecrowSprite();
+    else if (hash01(i * 31 + 7) < 0.4) {
+      const m = tileMetres(i, 640, f);
+      if (m < 430) img = roll < 0.5 ? barnSprite() : roll < 0.75 ? siloSprite() : scarecrowSprite();
+      else if (m < 830) img = roll < 0.55 ? farmhouseSprite() : roll < 0.75 ? siloSprite() : scarecrowSprite();
+      else img = roll < 0.4 ? scarecrowSprite() : null;
+    }
+    if (img) blit(img, x + 120 + roll * 400, HORIZON + 32, 0.9 + roll * 0.2);
+  });
+
+  // the field
+  const field = ctx.createLinearGradient(0, HORIZON, 0, H);
+  field.addColorStop(0, '#a8d95e'); field.addColorStop(1, '#5fae37');
+  ctx.fillStyle = field; ctx.fillRect(0, HORIZON, W, H - HORIZON);
+  ctx.fillStyle = 'rgba(40,80,20,0.22)'; ctx.fillRect(0, HORIZON, W, 10);
+
+  // what grows along the back fence
+  tiles(0.55, 240, scroll, (i, x) => {
+    const roll = hash01(i * 11 + 5);
+    const img = roll < 0.3 ? pumpkinSprite() : roll < 0.55 ? cornstalkSprite() : roll < 0.7 ? sunflowerSprite() : roll < 0.82 ? bushSprite() : null;
+    if (img) blit(img, x + 30 + hash01(i * 13 + 1) * 180, HORIZON + 52, 0.8);
+  });
+
+  // the back fence, rail on rail
+  const fy = HORIZON + 44;
+  for (const ry of [-24, -11]) { rr(ctx, -10, fy + ry, W + 20, 8, 4); paint(ctx, '#c98d4b', '#5d3a17', 2.5); }
+  tiles(0.55, 76, scroll, (i, x) => { rr(ctx, x + 30, fy - 34, 11, 34, 3); paint(ctx, '#b98344', '#5d3a17', 2.5); });
+}
+
+/** The lanes: three worn paths across the field. active is the lane the turkey is in (a float while it changes). */
+function drawLanes(active) {
+  for (let lane = 0; lane < 3; lane++) {
+    const y = LANE_Y[lane];
+    const here = clamp(1 - Math.abs(active - lane), 0, 1);
+    const band = ctx.createLinearGradient(0, y - 62, 0, y + 16);
+    const tint = 0.13 + here * 0.09;
+    band.addColorStop(0, 'rgba(255,246,205,0)'); band.addColorStop(0.55, 'rgba(255,246,205,' + tint + ')'); band.addColorStop(1, 'rgba(255,246,205,0)');
+    ctx.fillStyle = band; ctx.fillRect(0, y - 62, W, 78);
+  }
+  // grass tufts, flowers and pebbles race past with the road
+  tiles(1, 34, game.roadScroll, (i, x) => {
+    const a = hash01(i * 3 + 1), b = hash01(i * 5 + 2), c = hash01(i * 7 + 3);
+    const px = x + a * 34, py = 448 + b * 266;
+    const s = 0.75 + b * 0.4;
+    if (c < 0.6) {
+      ctx.strokeStyle = c < 0.3 ? '#3f8f2a' : '#78c545'; ctx.lineWidth = 2.4 * s; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px - 5 * s, py - 11 * s); ctx.moveTo(px, py); ctx.lineTo(px + 1, py - 14 * s); ctx.moveTo(px, py); ctx.lineTo(px + 7 * s, py - 10 * s); ctx.stroke();
+    } else if (c < 0.74 || c < 0.86) {
+      ctx.fillStyle = c < 0.74 ? '#fff7d6' : '#ff9f2e';
+      for (let k = 0; k < 5; k++) { ctx.beginPath(); ctx.arc(px + Math.cos(k * 1.257) * 4 * s, py + Math.sin(k * 1.257) * 4 * s, 2.6 * s, 0, TAU); ctx.fill(); }
+      ctx.fillStyle = '#f1c453'; ctx.beginPath(); ctx.arc(px, py, 2.4 * s, 0, TAU); ctx.fill();
+    } else {
+      ell(ctx, px, py, 6 * s, 3.6 * s); ctx.fillStyle = 'rgba(120,100,70,0.55)'; ctx.fill();
+    }
+  });
+}
+
+// ------------------------------------------------------------------ 7. the run: state and simulation
+/** Where the feet touch the ground in each lane, far to near. */
+const LANE_Y = [478, 568, 656];
+/** Farther lanes are drawn a little smaller. */
+const LANE_SCALE = [0.84, 0.92, 1];
+/** The turkey's place on screen. */
+const TURKEY_X = 470;
+/** Speed in metres a second at the start of the road and at its end. */
+const SPEED_START = 9, SPEED_END = 14;
+/** A jump: take-off speed and gravity, in pixels. About 120 pixels high, 0.63 s long. */
+const JUMP_SPEED = 770, GRAVITY = 2450;
+const TURKEY_HALF_WIDTH = 26;
+/** A carving knife flies this much faster than the road scrolls. */
+const KNIFE_EXTRA_SPEED = 260;
+const KNIFE_HALF_WIDTH = 58;
+/** A jump clears a knife once the feet are this high. */
+const KNIFE_JUMP_CLEAR = 54;
+/** A wave of hazards appears this many metres before the turkey reaches it. */
+const SPAWN_AHEAD_M = 20;
+/** How far the farmer is behind, in metres: at 0 he has the turkey. */
+const GAP_MAX = 9.6, GAP_START = 5.6;
+/** He gains a little all the time; each dodge puts him back, each hit brings him on. */
+const GAP_DRIFT = -0.085, GAP_PER_DODGE = 0.42, GAP_LOST_ON_HIT = 1.75, GAP_LOST_ON_KNIFE = 1.4;
+/** Pixels between the farmer and the turkey for every metre of gap. */
+const GAP_PIXELS = 34;
+const ESCAPE_BONUS = 500;
+const STARTING_LIVES = 3;
+/** What each obstacle is to the turkey: half its width, and how high a jump must be to clear it. */
+const OBSTACLE_SPECS = { oven: { halfWidth: 60, clearHeight: 9999 }, fence: { halfWidth: 56, clearHeight: 44 }, hay: { halfWidth: 56, clearHeight: 58 } };
+/** The road in three stretches; the HUD names each as it begins. */
+const ZONES = [{ from: 0, name: 'THE FARMYARD' }, { from: 350, name: 'THE HARVEST FIELDS' }, { from: 750, name: "THE WOODS' EDGE" }];
+const LEAF_COLORS = ['#ef7f2c', '#d8472c', '#f3b233', '#c9702a'];
+
+/** Everything that changes while the game runs. */
+const game = {
+  mode: 'title',            // title | playing | paused | ending | result
+  time: 0,                  // seconds since the page loaded: drives every idle animation
+  titleScroll: 1900,        // how far the scenery has moved on the title screen, in pixels
+  roadScroll: 0,            // how far the road has moved: grass tufts and leaves race past with it
+  extraScroll: 0,           // scenery moved during an ending, when the route itself has stopped
+  run: null,                // the run in play, or none on the title screen
+  farmer: { lane: 1, reach: 0, phase: 0 },
+  obstacles: [],
+  knives: [],
+  corn: [],
+  particles: [],
+  popups: [],
+  leaves: [],
+  ending: null,
+  result: null,
+  banner: null,
+  hint: 0,                  // seconds the control hint under the HUD still shows
+  shake: 0,                 // 0..1: how hard the screen shakes
+  hurt: 0,                  // 0..1: the red flash of a hit
+  rng: makeRng(1),          // shapes the run: the same seed lays out the same road
+  fx: makeRng(20261126),    // dust, feathers and leaves: looks only
+  best: 0,
+};
+
+const BEST_KEY = 'turkey-on-the-loose.best';
+function loadBest() { try { game.best = Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { game.best = 0; } }
+function saveBest() { try { localStorage.setItem(BEST_KEY, String(game.best)); } catch (e) { /* storage may be refused: the best score simply is not kept */ } }
+
+function resetLeaves() {
+  game.leaves = [];
+  for (let i = 0; i < 18; i++) {
+    game.leaves.push({ x: game.fx() * (W + 200), y: game.fx() * H, size: 7 + game.fx() * 8, spin: 1 + game.fx() * 3, turn: game.fx() * TAU, fall: 38 + game.fx() * 50, sway: game.fx() * TAU, color: LEAF_COLORS[i % LEAF_COLORS.length] });
+  }
+}
+function updateLeaves(dt, road) {
+  for (const leaf of game.leaves) {
+    leaf.sway += dt * 1.7;
+    leaf.x -= (road * 1.2 + 34 + Math.sin(leaf.sway) * 26) * dt;
+    leaf.y += leaf.fall * dt;
+    leaf.turn += leaf.spin * dt;
+    if (leaf.x < -30 || leaf.y > H + 30) { leaf.x = W + 20 + game.fx() * 260; leaf.y = -20 - game.fx() * 200; }
+  }
+}
+
+/** The stretch of road a distance is in. */
+function zoneAt(metres) {
+  let zone = 0;
+  for (let i = 1; i < ZONES.length; i++) if (metres >= ZONES[i].from) zone = i;
+  return zone;
+}
+function laneGroundY(lane) { const i = clamp(Math.floor(lane), 0, 2), j = Math.min(2, i + 1); return lerp(LANE_Y[i], LANE_Y[j], lane - i); }
+function laneScale(lane) { const i = clamp(Math.floor(lane), 0, 2), j = Math.min(2, i + 1); return lerp(LANE_SCALE[i], LANE_SCALE[j], lane - i); }
+/** Where on screen a hazard at `metres` along the route is now. */
+function hazardX(metres) { return TURKEY_X + (metres - game.run.dist) * PXM - game.extraScroll; }
+
+function newRun() {
+  game.obstacles = []; game.knives = []; game.corn = []; game.popups = []; game.particles = [];
+  game.farmer = { lane: 1, reach: 0, phase: 0 };
+  game.extraScroll = 0; game.shake = 0; game.hurt = 0;
+  return {
+    dist: 0, speed: 0, score: 0, corn: 0, chain: 0, dodges: 0, combo: 0, lives: STARTING_LIVES,
+    gap: GAP_START, lane: 1, lanePos: 1, y: 0, vy: 0, onGround: true,
+    inv: 0,                // seconds of blinking invincibility after a hit
+    stun: 0,               // seconds of stumbling after a hit
+    push: 0,               // knocked back after a hit, easing back to place
+    squash: 0, stretch: 0, // landing and take-off
+    blink: 0, blinkWait: 2,
+    nextAt: 12,            // metres along the route where the next wave waits
+    lastZone: 0,           // the stretch of road the turkey was in last, for the banner that names a new one
+    beat: 0,               // seconds to the next heart beat
+    newBest: false,
+  };
+}
+
+/** Begins a run from any screen. A seed lays out the same road every time; none lays out a new one. */
+function startRun(seed) {
+  game.rng = makeRng(seed === undefined ? (Date.now() & 0x7fffffff) : seed);
+  game.run = newRun();
+  game.mode = 'playing';
+  game.ending = null;
+  game.result = null;
+  game.banner = { text: 'GO!', sub: 'Run ' + GOAL_M + ' m to the woods', t: 0, life: 2.2 };
+  game.hint = 6;
+  Sound.start();
+  Sound.setDanger(false);
+  announce('Run started. Switch lanes with the up and down arrows, jump with the space bar, reach the woods.');
+}
+
+/** One tick of the game. Called with a fixed step so a run plays out the same on every machine. */
+function update(dt) {
+  game.time += dt;
+  const r = game.run;
+  if (game.mode === 'paused') return;
+  if (game.mode === 'title') { game.titleScroll += dt * 16; game.roadScroll = game.titleScroll * 1.6; updateLeaves(dt, 30); return; }
+  updateParticles(dt);
+  updatePopups(dt);
+  game.shake = Math.max(0, game.shake - dt * 2.2);
+  game.hurt = Math.max(0, game.hurt - dt * 1.8);
+  game.hint = Math.max(0, game.hint - dt);
+  if (game.mode === 'playing') { updateRun(dt); updateBanner(dt); }
+  else if (game.mode === 'ending') updateEnding(dt);
+  else if (game.mode === 'result') game.result.t += dt;
+  updateLeaves(dt, game.mode === 'ending' ? game.ending.speed : 24);
+}
+
+function updateRun(dt) {
+  const r = game.run;
+  const metreSpeed = lerp(SPEED_START, SPEED_END, clamp(r.dist / GOAL_M, 0, 1));
+  r.speed = metreSpeed * PXM * (r.stun > 0 ? 0.7 : 1);
+  r.dist += (r.speed / PXM) * dt;
+  game.roadScroll = r.dist * PXM;
+
+  // the jump
+  if (!r.onGround) {
+    r.y += r.vy * dt;
+    r.vy -= GRAVITY * dt;
+    if (r.y <= 0) {
+      r.y = 0; r.vy = 0; r.onGround = true; r.squash = 0.14;
+      emit('dust', TURKEY_X, laneGroundY(r.lanePos), 5, { speed: 70, vy: -26, life: 0.4, size: 8 });
+      Sound.land();
+    }
+  }
+  r.squash = Math.max(0, r.squash - dt);
+  r.stretch = Math.max(0, r.stretch - dt);
+  r.inv = Math.max(0, r.inv - dt);
+  r.stun = Math.max(0, r.stun - dt);
+  r.push = Math.max(0, r.push - dt * 2.4);
+  r.blink = Math.max(0, r.blink - dt);
+  r.blinkWait -= dt;
+  if (r.blinkWait <= 0) { r.blinkWait = 2 + game.fx() * 2.4; r.blink = 0.12; }
+  r.lanePos += (r.lane - r.lanePos) * Math.min(1, dt * 16);
+
+  // the farmer runs in the turkey's lane, reaching further the closer he is
+  game.farmer.lane += (r.lane - game.farmer.lane) * Math.min(1, dt * 7);
+  game.farmer.phase += dt * (10 + metreSpeed * 0.4);
+  game.farmer.reach = 0.4 + (1 - r.gap / GAP_MAX) * 0.6;
+
+  // he gains ground all the time
+  r.gap = clamp(r.gap + GAP_DRIFT * dt, 0, GAP_MAX);
+
+  while (game.mode === 'playing' && r.nextAt - r.dist < SPAWN_AHEAD_M) r.nextAt += spawnWave(r.nextAt);
+  moveHazards(dt);
+
+  // the heart beats louder the closer he is
+  const close = 1 - r.gap / GAP_MAX;
+  Sound.setDanger(close > 0.74);
+  if (close > 0.74) { r.beat -= dt; if (r.beat <= 0) { r.beat = 0.62; Sound.heartbeat(); } }
+
+  // dust behind the feet
+  if (r.onGround && game.fx() < dt * 14) emit('dust', TURKEY_X - 20, laneGroundY(r.lanePos), 1, { speed: 26, vy: -18, life: 0.4, size: 6 });
+
+  if (game.mode !== 'playing') return;
+  if (r.dist >= GOAL_M) beginEnding('escaped', 'distance');
+  else if (r.gap <= 0.02) beginEnding('caught', 'farmer');
+}
+
+/**
+ * Lays out the next wave of hazards at `at` metres along the road and returns how many metres to
+ * leave before the one after. The road grows harder: knives only after the first 120 m, two lanes
+ * blocked at once after 240 m, and the waves closer together toward the woods.
+ */
+function spawnWave(at) {
+  const rng = game.rng;
+  const diff = clamp(at / GOAL_M, 0, 1);
+  const lanes = [0, 1, 2];
+  const lane = () => lanes.splice(Math.floor(rng() * lanes.length), 1)[0];
+  const roll = rng();
+  const knifeChance = at < 120 ? 0 : lerp(0.17, 0.3, diff);
+  if (at < 40) {
+    cornLine(lane(), at, 5);
+  } else if (roll < knifeChance) {
+    // a carving knife flies in along one lane; deeper in, an oven blocks a second lane at the same time
+    game.knives.push({ lane: lane(), m: at, hit: false, passed: false, warned: false });
+    if (at > 430 && rng() < 0.5) addObstacle('oven', lane(), at + 1.2);
+    if (rng() < 0.6) cornLine(lane(), at - 1.4, 4);
+  } else if (at > 240 && roll > 0.66) {
+    // two lanes blocked, never by two ovens: one is always there to jump
+    const first = rng() < 0.5 ? 'oven' : 'fence';
+    const second = first === 'oven' ? (rng() < 0.5 ? 'fence' : 'hay') : (rng() < 0.5 ? 'oven' : 'hay');
+    addObstacle(first, lane(), at);
+    addObstacle(second, lane(), at + 0.4);
+    cornLine(lane(), at - 0.8, 4);
+  } else {
+    const kind = at < 85 ? (rng() < 0.5 ? 'fence' : 'hay') : weighted(rng, [['fence', 0.34], ['hay', 0.3], ['oven', 0.36]]);
+    addObstacle(kind, lane(), at);
+    if (kind === 'oven') { if (rng() < 0.6) cornLine(lane(), at, 4); }
+    else if (rng() < 0.45) cornArc(lane(), at);
+    else if (rng() < 0.5) cornLine(lane(), at - 1, 4);
+  }
+  return lerp(64, 42, diff) + rng() * 10;
+}
+function addObstacle(kind, lane, m) {
+  game.obstacles.push({ kind, lane, m, halfWidth: OBSTACLE_SPECS[kind].halfWidth, clearHeight: OBSTACLE_SPECS[kind].clearHeight, hit: false, passed: false });
+}
+function cornAt(lane, m, h) { game.corn.push({ lane, m, h, taken: false, seed: game.rng() * TAU }); }
+/** A row of cobs on the ground. */
+function cornLine(lane, m, count) { for (let i = 0; i < count; i++) cornAt(lane, m + i * 0.85, 0); }
+/** Five cobs in the shape of a jump, over a fence or a hay bale. */
+function cornArc(lane, m) { [[-1.6, 34], [-0.8, 104], [0, 156], [0.8, 104], [1.6, 34]].forEach((c) => cornAt(lane, m + c[0], c[1])); }
+
+/** Knives on, everything checked against the turkey, corn picked up, what is far behind removed. */
+function moveHazards(dt) {
+  const r = game.run;
+  for (let i = game.obstacles.length - 1; i >= 0; i--) {
+    const o = game.obstacles[i];
+    const x = hazardX(o.m);
+    if (x < -280) { game.obstacles.splice(i, 1); continue; }
+    if (game.mode !== 'playing') continue;
+    if (!o.hit && !o.passed && o.lane === r.lane && Math.abs(x - TURKEY_X) < o.halfWidth + TURKEY_HALF_WIDTH && r.y < o.clearHeight) hitTurkey(o.kind);
+    if (!o.passed && x + o.halfWidth < TURKEY_X - TURKEY_HALF_WIDTH) { o.passed = true; if (!o.hit) dodged(); }
+  }
+  for (let i = game.knives.length - 1; i >= 0; i--) {
+    const k = game.knives[i];
+    k.m -= (KNIFE_EXTRA_SPEED * dt) / PXM;
+    const x = hazardX(k.m);
+    if (x < -240) { game.knives.splice(i, 1); continue; }
+    if (game.mode !== 'playing') continue;
+    if (!k.warned && x < W + 70) { k.warned = true; Sound.warn(); }
+    if (!k.hit && !k.passed && k.lane === r.lane && Math.abs(x - TURKEY_X) < KNIFE_HALF_WIDTH + TURKEY_HALF_WIDTH && r.y < KNIFE_JUMP_CLEAR) hitTurkey('knife');
+    if (!k.passed && x + KNIFE_HALF_WIDTH < TURKEY_X - TURKEY_HALF_WIDTH) { k.passed = true; if (!k.hit) dodged(); }
+  }
+  for (const c of game.corn) {
+    const x = hazardX(c.m);
+    if (!c.taken && game.mode === 'playing' && c.lane === r.lane && Math.abs(x - TURKEY_X) < 38 && c.h > r.y - 12 && c.h < r.y + 100) collectCorn(c);
+  }
+  for (let i = game.corn.length - 1; i >= 0; i--) if (hazardX(game.corn[i].m) < -140) game.corn.splice(i, 1);
+}
+
+/** The turkey ran into something: a heart gone, a blink of invincibility, and the farmer that much closer. */
+function hitTurkey(kind) {
+  const r = game.run;
+  if (r.inv > 0) return;
+  r.lives -= 1;
+  r.inv = 1.7; r.stun = 0.5; r.push = 1; r.combo = 0; r.chain = 0;
+  r.gap -= kind === 'knife' ? GAP_LOST_ON_KNIFE : GAP_LOST_ON_HIT;
+  game.shake = 0.5; game.hurt = 0.5;
+  const y = laneGroundY(r.lanePos) - 60 * laneScale(r.lanePos);
+  emit('feather', TURKEY_X, y, 8, { speed: 170, vy: -130, life: 1, size: 8, colors: ['#b9702f', '#f4dba6', '#7a4520'] });
+  if (kind === 'fence') emit('plank', TURKEY_X + 40, y, 7, { speed: 220, vy: -190, life: 0.8, size: 9 });
+  else if (kind === 'hay') emit('straw', TURKEY_X + 40, y, 12, { speed: 220, vy: -170, life: 0.7, size: 8 });
+  else emit('spark', TURKEY_X + 40, y, 12, { speed: 260, vy: -90, life: 0.45, size: 5, colors: ['#fff3a0', '#ffd23a', '#ffffff'] });
+  game.popups.push({ text: kind === 'knife' ? 'SLICE!' : 'OUCH!', x: TURKEY_X, y: y - 70, t: 0, life: 0.9, color: '#ff6b5e', size: 36 });
+  Sound.hit();
+  announce(kind === 'knife' ? 'Hit by a carving knife.' : 'Ran into a ' + kind + '.');
+  if (r.lives <= 0) beginEnding('caught', 'hearts');
+  else if (r.gap <= 0.02) beginEnding('caught', 'farmer');
+}
+
+/** A hazard went by untouched: points, and the farmer falls that much behind. */
+function dodged() {
+  const r = game.run;
+  r.dodges += 1;
+  r.combo = Math.min(5, r.combo + 1);
+  r.score += 5;
+  r.gap = Math.min(GAP_MAX, r.gap + GAP_PER_DODGE);
+  game.popups.push({ text: r.combo >= 2 ? 'NICE x' + r.combo : 'NICE', x: TURKEY_X + 6, y: laneGroundY(r.lanePos) - 170 * laneScale(r.lanePos), t: 0, life: 0.75, color: '#fff3b0', size: 24 });
+  Sound.dodge(r.combo);
+}
+
+/** Golden corn: ten points, and each cob picked up in a row rings a little higher. */
+function collectCorn(cob) {
+  const r = game.run;
+  cob.taken = true;
+  r.corn += 1; r.score += 10; r.chain = Math.min(10, r.chain + 1);
+  const s = LANE_SCALE[cob.lane];
+  const x = hazardX(cob.m), y = LANE_Y[cob.lane] - cob.h * s - 30 * s;
+  emit('spark', x, y, 8, { speed: 190, life: 0.45, size: 5, colors: ['#fff3a0', '#ffd23a', '#ffffff'] });
+  game.popups.push({ text: '+10', x, y: y - 26, t: 0, life: 0.8, color: '#ffe066', size: 32 });
+  Sound.collect(r.chain);
+}
+
+/** The run is over: the turkey reached the woods, lost its hearts, or was caught by the farmer. */
+function beginEnding(kind, reason) {
+  if (game.mode !== 'playing') return;
+  const r = game.run;
+  if (kind === 'escaped') r.dist = GOAL_M;
+  r.newBest = r.score + (kind === 'escaped' ? ESCAPE_BONUS : 0) > game.best;
+  if (kind === 'escaped') r.score += ESCAPE_BONUS;
+  game.best = Math.max(game.best, r.score);
+  saveBest();
+  game.mode = 'ending';
+  game.banner = null;
+  game.ending = { kind, reason, t: 0, grab: 0, speed: r.speed, thumped: false };
+  if (kind === 'escaped') {
+    Sound.escaped();
+    emit('leaf', TURKEY_X, laneGroundY(r.lanePos) - 90, 16, { speed: 260, vy: -200, life: 1.3, size: 9 });
+  } else {
+    Sound.caught();
+  }
+  announce(kind === 'escaped' ? 'Escaped! You reached the woods.' : reason === 'hearts' ? 'Caught: out of hearts.' : 'Caught by the farmer.');
+}
+
+/** The moment a run ends: the turkey sprints into the trees, or the farmer gets his hands on it. */
+function updateEnding(dt) {
+  const e = game.ending;
+  e.t += dt;
+  game.run.lanePos += (game.run.lane - game.run.lanePos) * Math.min(1, dt * 16);
+  game.farmer.lane += (game.run.lane - game.farmer.lane) * Math.min(1, dt * 16);
+  if (e.kind === 'escaped') {
+    e.speed = lerp(e.speed, 1750, 1 - Math.exp(-dt * 2.6));
+    game.extraScroll += e.speed * dt;
+    if (game.fx() < dt * 26) emit('leaf', TURKEY_X + 300, 200 + game.fx() * 420, 1, { speed: 200, life: 0.9, size: 9 });
+  } else {
+    e.speed = lerp(e.speed, 0, 1 - Math.exp(-dt * 10));
+    game.extraScroll += e.speed * dt;
+    e.grab = smooth((e.t - 0.3) / 0.45);
+    if (!e.thumped && e.t >= 0.75) {
+      e.thumped = true;
+      game.shake = 0.6;
+      Sound.thud();
+      emit('feather', TURKEY_X, laneGroundY(game.run.lanePos) - 110, 12, { speed: 230, vy: -200, life: 1.2, size: 8, colors: ['#b9702f', '#f4dba6', '#7a4520'] });
+      game.popups.push({ text: 'SQWAWK!!', x: TURKEY_X + 30, y: laneGroundY(game.run.lanePos) - 250, t: 0, life: 1.1, color: '#ffffff', size: 34 });
+    }
+  }
+  if (e.t >= (e.kind === 'escaped' ? 2.1 : 1.9)) {
+    game.mode = 'result';
+    game.result = { kind: e.kind, reason: e.reason, t: 0 };
+  }
+}
+
+function pauseGame() {
+  if (game.mode !== 'playing') return;
+  game.mode = 'paused';
+  Sound.setDanger(false);
+  announce('Paused.');
+}
+function resumeGame() {
+  if (game.mode !== 'paused') return;
+  game.mode = 'playing';
+  announce('Running again.');
+}
+function toTitle() {
+  game.mode = 'title';
+  game.run = null;
+  game.ending = null; game.result = null; game.banner = null;
+  game.particles = []; game.popups = [];
+  Sound.setDanger(false);
+  announce('Turkey on the Loose. Press Enter or click to start.');
+}
+
+/** The turkey's place on screen: knocked back after a hit, and sprinting ahead when it escapes. */
+function turkeyScreenX() {
+  const r = game.run, e = game.ending;
+  let x = TURKEY_X - 46 * r.push * (2 - r.push);
+  if (e && e.kind === 'escaped') x += smooth(e.t / 1.7) * 560;
+  return x;
+}
+/** The farmer's place on screen: a gap behind the turkey, closing on it when he catches it. */
+function farmerScreenX() {
+  const r = game.run, e = game.ending;
+  let x = TURKEY_X - 118 - r.gap * GAP_PIXELS;
+  if (e) {
+    if (e.kind === 'caught') x = lerp(x, turkeyScreenX() - 100, e.grab);
+    else x -= smooth(e.t / 1.5) * 780;
+  }
+  return x;
+}
+
+// ------------------------------------------------------------------ 8. particles and score popups
+/**
+ * Throws out a handful of particles. o: speed, the push vx and vy, life in seconds, size, colors.
+ * Particles are looks only: none of them changes how the run plays out.
+ */
+function emit(kind, x, y, count, o) {
+  o = o || {};
+  for (let i = 0; i < count; i++) {
+    const angle = game.fx() * TAU;
+    const speed = (o.speed || 120) * (0.4 + game.fx() * 0.8);
+    const life = (o.life || 0.6) * (0.7 + game.fx() * 0.6);
+    game.particles.push({
+      kind, x, y,
+      vx: Math.cos(angle) * speed + (o.vx || 0),
+      vy: Math.sin(angle) * speed + (o.vy || 0),
+      life, max: life,
+      size: (o.size || 6) * (0.7 + game.fx() * 0.6),
+      color: o.colors ? o.colors[Math.floor(game.fx() * o.colors.length)] : '#ffffff',
+      rot: game.fx() * TAU,
+      spin: (game.fx() - 0.5) * 12,
+    });
+  }
+  if (game.particles.length > 260) game.particles.splice(0, game.particles.length - 260);
+}
+function updateParticles(dt) {
+  for (let i = game.particles.length - 1; i >= 0; i--) {
+    const p = game.particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { game.particles.splice(i, 1); continue; }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.spin * dt;
+    if (p.kind === 'feather' || p.kind === 'leaf') { p.vy += 140 * dt; p.vx *= 1 - dt * 1.8; p.x -= 60 * dt; }
+    else if (p.kind === 'dust') { p.vx *= 1 - dt * 3; p.vy *= 1 - dt * 3; p.size += 14 * dt; }
+    else { p.vy += 620 * dt; p.vx *= 1 - dt * 0.6; }
+  }
+}
+function drawParticles() {
+  for (const p of game.particles) {
+    const fade = clamp(p.life / p.max, 0, 1);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.globalAlpha = p.kind === 'dust' ? fade * 0.5 : fade;
+    if (p.kind === 'dust') { ctx.beginPath(); ctx.arc(0, 0, p.size, 0, TAU); ctx.fillStyle = '#f1e4b8'; ctx.fill(); }
+    else if (p.kind === 'feather' || p.kind === 'leaf') {
+      ctx.beginPath(); ctx.moveTo(-p.size, 0); ctx.quadraticCurveTo(0, -p.size * 0.8, p.size, 0); ctx.quadraticCurveTo(0, p.size * 0.8, -p.size, 0);
+      ctx.fillStyle = p.color; ctx.fill();
+      ctx.strokeStyle = 'rgba(60,30,10,0.5)'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(-p.size, 0); ctx.lineTo(p.size, 0); ctx.stroke();
+    } else if (p.kind === 'plank') { rr(ctx, -p.size, -p.size * 0.35, p.size * 2, p.size * 0.7, 2); ctx.fillStyle = '#b57a3e'; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#4f2e12'; ctx.stroke(); }
+    else if (p.kind === 'straw') { ctx.strokeStyle = '#efc94c'; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(-p.size, 0); ctx.lineTo(p.size, 0); ctx.stroke(); }
+    else { ctx.fillStyle = p.color; ctx.beginPath(); for (let k = 0; k < 8; k++) { const radius = k % 2 ? p.size * 0.4 : p.size; ctx.lineTo(Math.cos(k * Math.PI / 4) * radius, Math.sin(k * Math.PI / 4) * radius); } ctx.closePath(); ctx.fill(); }
+    ctx.restore();
+  }
+}
+function updatePopups(dt) {
+  for (let i = game.popups.length - 1; i >= 0; i--) {
+    game.popups[i].t += dt;
+    if (game.popups[i].t >= game.popups[i].life) game.popups.splice(i, 1);
+  }
+}
+function drawPopups() {
+  for (const p of game.popups) {
+    const k = p.t / p.life;
+    label(ctx, p.text, p.x, p.y - 56 * k, p.size * pop(Math.min(1, p.t / 0.18)), p.color, { weight: 900, family: FONT_DISPLAY, outline: INK, lineWidth: 7, alpha: k > 0.7 ? (1 - k) / 0.3 : 1 });
+  }
+}
+
+// ------------------------------------------------------------------ 9. HUD
+function hudPanel(x, y, w, h) {
+  rr(ctx, x, y, w, h, 18);
+  ctx.fillStyle = 'rgba(52,30,12,0.8)';
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,214,150,0.55)';
+  ctx.stroke();
+}
+function drawHeart(x, y, size, full) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(size / 50, size / 50);
+  ctx.beginPath();
+  ctx.moveTo(0, 17);
+  ctx.bezierCurveTo(-24, 0, -26, -22, -12, -22);
+  ctx.bezierCurveTo(-5, -22, 0, -17, 0, -11);
+  ctx.bezierCurveTo(0, -17, 5, -22, 12, -22);
+  ctx.bezierCurveTo(26, -22, 24, 0, 0, 17);
+  if (full) {
+    const red = ctx.createLinearGradient(0, -22, 0, 17);
+    red.addColorStop(0, '#ff6b5e'); red.addColorStop(1, '#d7262c');
+    paint(ctx, red, INK, 5);
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.beginPath(); ctx.ellipse(-10, -13, 5, 3.4, -0.6, 0, TAU); ctx.fill();
+  } else {
+    paint(ctx, 'rgba(0,0,0,0.35)', 'rgba(255,235,200,0.7)', 4);
+  }
+  ctx.restore();
+}
+/** The farmer's head, for the gap meter. */
+function drawFarmerHead(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.beginPath(); ctx.arc(0, 2, 15, 0, TAU); paint(ctx, '#f0bd92', INK, 2.5);
+  ctx.beginPath(); ctx.arc(0, 3, 15, 0.1 * Math.PI, 0.9 * Math.PI); ctx.closePath(); ctx.fillStyle = '#7a5a3c'; ctx.fill();
+  ctx.beginPath(); ctx.arc(6, -1, 4.2, 0, TAU); ctx.fillStyle = '#ffffff'; ctx.fill();
+  ctx.beginPath(); ctx.arc(7.2, -1, 2.1, 0, TAU); ctx.fillStyle = '#160b04'; ctx.fill();
+  ctx.strokeStyle = '#3a2210'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(1, -9); ctx.lineTo(11, -5.5); ctx.stroke();
+  ell(ctx, 0, -12, 21, 5); paint(ctx, '#ecc65c', INK, 2.5);
+  rr(ctx, -10, -29, 20, 17, 6); paint(ctx, '#f2d27a', INK, 2.5);
+  ctx.fillStyle = '#7a4a1e'; ctx.fillRect(-10, -17, 20, 4);
+  ctx.restore();
+}
+/** The turkey's head, for the gap meter. */
+function drawTurkeyHead(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.beginPath(); ctx.arc(0, 0, 13, 0, TAU); paint(ctx, '#8f5426', OUTLINE, 2.5);
+  poly(ctx, [[11, -4], [26, 2], [11, 7]]); paint(ctx, '#f7a823', OUTLINE, 2);
+  ctx.beginPath(); ctx.arc(13, -6, 4, 0, TAU); paint(ctx, '#e23b36', OUTLINE, 1.8);
+  ctx.beginPath(); ctx.arc(4, -3, 4.6, 0, TAU); ctx.fillStyle = '#ffffff'; ctx.fill();
+  ctx.beginPath(); ctx.arc(5.6, -3, 2.3, 0, TAU); ctx.fillStyle = '#160b04'; ctx.fill();
+  ctx.restore();
+}
+/** The corn icon beside the score. */
+function drawCornIcon(x, y, s) {
+  ctx.save();
+  ctx.translate(x, y); ctx.scale(s, s); ctx.rotate(-0.25);
+  ctx.drawImage(cornSprite(), -30, -42, 60, 84);
+  ctx.restore();
+}
+
+/** Score, distance, lives and the farmer's gap: always on top of the screen while a run lasts. */
+function drawHud() {
+  const r = game.run;
+  // score
+  hudPanel(20, 14, 300, 94);
+  drawCornIcon(176, 60, 0.62);
+  label(ctx, 'SCORE', 42, 38, 18, '#ffd98a', { align: 'left' });
+  label(ctx, String(r.score), 42, 78, 50, '#fff7e6', { align: 'left', weight: 900, family: FONT_DISPLAY, maxW: 120 });
+  if (r.combo >= 2) label(ctx, 'COMBO x' + r.combo, 298, 78, 26, '#ffb347', { align: 'right', weight: 900, outline: 'rgba(60,30,5,0.9)', lineWidth: 5 });
+  // distance, with the road's three stretches on a bar to the woods
+  hudPanel(332, 14, 392, 94);
+  label(ctx, 'DISTANCE', 354, 36, 18, '#ffd98a', { align: 'left' });
+  label(ctx, ZONES[zoneAt(r.dist)].name, 702, 36, 15, '#ffe9c2', { align: 'right' });
+  label(ctx, Math.floor(r.dist) + ' m', 354, 68, 44, '#fff7e6', { align: 'left', weight: 900, family: FONT_DISPLAY, maxW: 230 });
+  label(ctx, 'of ' + GOAL_M + ' m', 702, 70, 20, '#ffe9c2', { align: 'right' });
+  const bx = 354, by = 92, bw = 348, bh = 9;
+  rr(ctx, bx, by, bw, bh, 4.5); ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fill();
+  const done = clamp(r.dist / GOAL_M, 0, 1);
+  if (done > 0) { rr(ctx, bx, by, Math.max(9, bw * done), bh, 4.5); ctx.fillStyle = '#ffb020'; ctx.fill(); }
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  for (let i = 1; i < ZONES.length; i++) ctx.fillRect(bx + (bw * ZONES[i].from) / GOAL_M - 1.5, by - 3, 3, bh + 6);
+  // lives
+  hudPanel(736, 14, 196, 94);
+  label(ctx, 'LIVES', 758, 36, 18, '#ffd98a', { align: 'left' });
+  for (let i = 0; i < STARTING_LIVES; i++) drawHeart(786 + i * 50, 74, 44, i < r.lives);
+  // the farmer's gap: his head slides toward the turkey's as he closes in
+  hudPanel(944, 14, 236, 94);
+  label(ctx, 'FARMER GAP', 964, 36, 18, '#ffd98a', { align: 'left' });
+  const mx0 = 980, mx1 = 1150, my = 76;
+  const close = clamp(1 - r.gap / GAP_MAX, 0, 1);
+  rr(ctx, mx0, my - 9, mx1 - mx0, 18, 9); ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fill();
+  const meter = ctx.createLinearGradient(mx0, 0, mx1, 0);
+  meter.addColorStop(0, '#58c45a'); meter.addColorStop(0.5, '#ffcf3a'); meter.addColorStop(1, '#e5483b');
+  rr(ctx, mx0, my - 9, mx1 - mx0, 18, 9); ctx.fillStyle = meter; ctx.globalAlpha = 0.55; ctx.fill(); ctx.globalAlpha = 1;
+  label(ctx, r.gap.toFixed(1) + ' m', (mx0 + mx1) / 2, my + 1, 17, '#ffffff', { outline: 'rgba(40,16,4,0.85)', lineWidth: 4 });
+  drawFarmerHead(lerp(mx0 + 6, mx1 - 6, close), my, 0.86);
+  drawTurkeyHead(mx1 + 20, my, 0.86);
+
+  // the danger bar along the left edge: the same gap, tall and plain
+  const dx = 6, dy0 = 150, dy1 = 690;
+  rr(ctx, 0, dy0, 13, dy1 - dy0, 6); ctx.fillStyle = 'rgba(30,16,6,0.62)'; ctx.fill();
+  const fillTop = lerp(dy1 - 14, dy0 + 14, close);
+  const edge = ctx.createLinearGradient(0, dy0, 0, dy1);
+  edge.addColorStop(0, '#e5483b'); edge.addColorStop(0.5, '#ffcf3a'); edge.addColorStop(1, '#58c45a');
+  rr(ctx, 3, fillTop, 7, dy1 - 14 - fillTop, 3.5); ctx.fillStyle = edge; ctx.fill();
+  ctx.beginPath(); ctx.arc(dx, fillTop, close > 0.74 ? 11 : 9, 0, TAU); paint(ctx, close > 0.74 ? '#e5483b' : '#ffcf3a', INK, 2.5);
+  drawTurkeyHead(dx, dy0 + 20, 0.5);
+
+  if (game.hint > 0) {
+    const alpha = Math.min(1, game.hint / 1.2);
+    label(ctx, 'UP / DOWN  switch lane        SPACE  jump', W / 2, 132, 22, '#fff7e6', { weight: 700, outline: 'rgba(40,16,4,0.9)', lineWidth: 5, alpha });
+  }
+}
+
+/** The big word that marks the start and each stretch of road. */
+function drawBanner() {
+  const b = game.banner;
+  if (!b) return;
+  const k = b.t / b.life;
+  const alpha = k > 0.8 ? (1 - k) / 0.2 : 1;
+  const rise = (1 - pop(Math.min(1, b.t / 0.4))) * 40;
+  ctx.save();
+  ctx.translate(W / 2, 262 + rise);
+  ctx.rotate(Math.sin(game.time * 2.4) * 0.012);
+  ctx.scale(pop(Math.min(1, b.t / 0.4)), pop(Math.min(1, b.t / 0.4)));
+  label(ctx, b.text, 0, 0, 128, '#fff3d0', { weight: 900, family: FONT_DISPLAY, outline: '#a8351c', lineWidth: 16, shadow: 'rgba(40,16,4,0.45)', alpha });
+  label(ctx, b.sub, 0, 78, 30, '#ffffff', { weight: 900, outline: INK, lineWidth: 7, alpha });
+  ctx.restore();
+}
+function updateBanner(dt) {
+  const r = game.run;
+  if (game.banner) {
+    game.banner.t += dt;
+    if (game.banner.t >= game.banner.life) game.banner = null;
+  }
+  if (game.mode === 'playing') {
+    const zone = zoneAt(r.dist);
+    if (zone !== r.lastZone) {
+      r.lastZone = zone;
+      if (zone > 0) game.banner = { text: ZONES[zone].name, sub: zone === 2 ? 'The woods are close!' : 'The road gets harder', t: 0, life: 2.4 };
+    }
+  }
+}
+
+/** A red pulse round the edge of the screen while the farmer is at the tail feathers. */
+function drawDanger() {
+  const r = game.run;
+  const close = 1 - r.gap / GAP_MAX;
+  if (close <= 0.74) return;
+  const strength = (0.22 + 0.14 * Math.sin(game.time * 11)) * smooth((close - 0.74) / 0.2);
+  const edge = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.92);
+  edge.addColorStop(0, 'rgba(215,38,44,0)'); edge.addColorStop(1, 'rgba(215,38,44,' + strength.toFixed(3) + ')');
+  ctx.fillStyle = edge; ctx.fillRect(0, 0, W, H);
+}
+
+// ------------------------------------------------------------------ 10. screens
+/** Buttons are drawn where they are used and pressed through their id. */
+const ui = { buttons: [], hover: null, pressed: null };
+function buttonAt(x, y) {
+  for (let i = ui.buttons.length - 1; i >= 0; i--) {
+    const b = ui.buttons[i];
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b.id;
+  }
+  return null;
+}
+function drawButton(id, x, y, w, h, text, size, primary) {
+  const hot = ui.hover === id, down = ui.pressed === id;
+  ctx.save();
+  ctx.translate(x + w / 2, y + h / 2);
+  ctx.scale(hot && !down ? 1.045 : 1, hot && !down ? 1.045 : 1);
+  ctx.translate(-(x + w / 2), -(y + h / 2));
+  rr(ctx, x + 5, y + 9, w, h, h / 2); ctx.fillStyle = 'rgba(40,16,4,0.45)'; ctx.fill();
+  const fill = ctx.createLinearGradient(0, y, 0, y + h);
+  if (primary) { fill.addColorStop(0, hot ? '#ffe066' : '#ffc63d'); fill.addColorStop(1, hot ? '#ff9236' : '#f07a1e'); }
+  else { fill.addColorStop(0, 'rgba(126,82,42,0.96)'); fill.addColorStop(1, 'rgba(88,52,22,0.96)'); }
+  rr(ctx, x, y + (down ? 4 : 0), w, h - (down ? 4 : 0), h / 2);
+  ctx.fillStyle = fill; ctx.fill();
+  ctx.lineWidth = 4; ctx.strokeStyle = primary ? '#7a2a10' : '#2a1408'; ctx.stroke();
+  label(ctx, text, x + w / 2, y + h / 2 + (down ? 3 : 0), size, '#fff8e8', { weight: 900, family: FONT_DISPLAY, outline: primary ? '#8a3a10' : '#2a1408', lineWidth: 7, maxW: w - 44 });
+  ctx.restore();
+  ui.buttons.push({ id, x, y, w, h });
+}
+/** A key cap with a word or a mark on it, drawn from its left edge. Returns its width. */
+function keyCap(x, y, text, mark) {
+  const w = mark ? 40 : Math.max(40, measure(ctx, text, 18, 900) + 26);
+  rr(ctx, x, y - 19, w, 38, 9); paint(ctx, '#fff3d6', '#5a2c12', 3);
+  rr(ctx, x + 4, y + 13, w - 8, 5, 2); ctx.fillStyle = '#d8bb8c'; ctx.fill();
+  if (mark === 'up' || mark === 'down') {
+    ctx.save(); ctx.translate(x + w / 2, y - 1); if (mark === 'down') ctx.rotate(Math.PI);
+    poly(ctx, [[-10, 6], [10, 6], [0, -8]]); ctx.fillStyle = '#5a2c12'; ctx.fill(); ctx.restore();
+  } else if (mark === 'mouse') {
+    rr(ctx, x + 12, y - 15, 17, 29, 8.5); paint(ctx, null, '#5a2c12', 2.6);
+    ctx.beginPath(); ctx.moveTo(x + 20.5, y - 12); ctx.lineTo(x + 20.5, y - 3); ctx.strokeStyle = '#5a2c12'; ctx.lineWidth = 2.6; ctx.stroke();
+  } else {
+    label(ctx, text, x + w / 2, y + 1, 18, '#5a2c12', { weight: 900 });
+  }
+  return w;
+}
+function drawMuteButton() {
+  const d = 56, x = W - 88, y = 26;
+  const hot = ui.hover === 'mute';
+  ctx.beginPath(); ctx.arc(x + d / 2, y + d / 2, d / 2, 0, TAU);
+  paint(ctx, hot ? 'rgba(96,58,26,0.96)' : 'rgba(52,30,12,0.82)', 'rgba(255,214,150,0.55)', 3);
+  ctx.save();
+  ctx.translate(x + d / 2, y + d / 2);
+  ctx.beginPath(); ctx.moveTo(-15, -6); ctx.lineTo(-7, -6); ctx.lineTo(3, -15); ctx.lineTo(3, 15); ctx.lineTo(-7, 6); ctx.lineTo(-15, 6); ctx.closePath(); ctx.fillStyle = '#fff6e3'; ctx.fill();
+  ctx.strokeStyle = '#fff6e3'; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  if (Sound.isMuted()) { ctx.beginPath(); ctx.moveTo(10, -9); ctx.lineTo(24, 9); ctx.moveTo(24, -9); ctx.lineTo(10, 9); ctx.stroke(); }
+  else { ctx.beginPath(); ctx.arc(5, 0, 11, -0.9, 0.9); ctx.stroke(); ctx.beginPath(); ctx.arc(5, 0, 18, -0.9, 0.9); ctx.stroke(); }
+  ctx.restore();
+  ui.buttons.push({ id: 'mute', x, y, w: d, h: d });
+}
+function pressButton(id) {
+  Sound.click();
+  if (id === 'mute') Sound.toggleMuted();
+  else if (id === 'start') startRun();
+  else if (id === 'resume') resumeGame();
+  else if (id === 'restart') startRun();
+  else if (id === 'quit') toTitle();
+  else if (id === 'again') startRun();
+}
+
+function ribbon(x, y, w, h, text, size) {
+  // the folded ends sit a little lower and further out than the band itself
+  poly(ctx, [[x - 36, y + 12], [x + 28, y + 12], [x + 28, y + h + 16], [x - 36, y + h + 16], [x - 14, y + h / 2 + 14]]); paint(ctx, '#a8351c', '#5a2410', 4);
+  poly(ctx, [[x + w + 36, y + 12], [x + w - 28, y + 12], [x + w - 28, y + h + 16], [x + w + 36, y + h + 16], [x + w + 14, y + h / 2 + 14]]); paint(ctx, '#a8351c', '#5a2410', 4);
+  rr(ctx, x, y, w, h, 10);
+  const orange = ctx.createLinearGradient(0, y, 0, y + h);
+  orange.addColorStop(0, '#ff9a3c'); orange.addColorStop(1, '#e2551f');
+  paint(ctx, orange, '#5a2410', 4);
+  label(ctx, text, x + w / 2, y + h / 2 + 3, size, '#fff6e3', { weight: 900, family: FONT_DISPLAY, outline: '#7a2a10', lineWidth: 9, maxW: w - 60 });
+}
+/** A row of key caps and what they do, centred on the screen. */
+function keyRow(y, items) {
+  let total = 0;
+  for (const it of items) total += (it[0] === 'key' ? (it[2] ? 40 : Math.max(40, measure(ctx, it[1], 18, 900) + 26)) : measure(ctx, it[1], 21, 700)) + (it[0] === 'key' ? 12 : 34);
+  let x = W / 2 - total / 2;
+  for (const it of items) {
+    if (it[0] === 'key') x += keyCap(x, y, it[1], it[2]) + 12;
+    else { label(ctx, it[1], x, y, 21, '#fff7e6', { align: 'left' }); x += measure(ctx, it[1], 21, 700) + 34; }
+  }
+}
+function speechBubble(x, y, text, size) {
+  const w = measure(ctx, text, size, 900, FONT_DISPLAY) + size * 1.1, h = size * 1.7;
+  rr(ctx, x - w / 2 + 3, y - h / 2 + 5, w, h, h / 2); ctx.fillStyle = 'rgba(20,8,2,0.35)'; ctx.fill();
+  rr(ctx, x - w / 2, y - h / 2, w, h, h / 2); paint(ctx, '#ffffff', INK, 4);
+  const base = y + h / 2 - 5;
+  poly(ctx, [[x - w * 0.26, base], [x - w * 0.34, base + size * 0.75], [x - w * 0.08, base]]); ctx.fillStyle = '#ffffff'; ctx.fill();
+  ctx.strokeStyle = INK; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(x - w * 0.26, base - 2); ctx.lineTo(x - w * 0.34, base + size * 0.75); ctx.lineTo(x - w * 0.08, base - 2); ctx.stroke();
+  label(ctx, text, x, y + 1, size, INK, { weight: 900, family: FONT_DISPLAY });
+}
+
+// ---- the hazards
+function obstacleSprite(kind) {
+  if (kind === 'fence') {
+    return sprite('fence', 130, 84, (g) => {
+      const O = '#4f2e12';
+      for (const px of [-54, 0, 54]) {
+        poly(g, [[px - 8, 0], [px - 8, -62], [px, -76], [px + 8, -62], [px + 8, 0]]); paint(g, '#b57a3e', O, 3);
+        g.strokeStyle = 'rgba(90,52,18,0.45)'; g.lineWidth = 2; g.beginPath(); g.moveTo(px - 2, -12); g.lineTo(px - 2, -54); g.stroke();
+      }
+      for (const ry of [-58, -30]) { rr(g, -65, ry, 130, 13, 5); paint(g, '#c98d4b', O, 3); }
+    });
+  }
+  if (kind === 'hay') {
+    return sprite('hay', 132, 92, (g) => {
+      const O = '#7a520e';
+      rr(g, -64, -84, 128, 84, 16); paint(g, '#eec043', O, 3.5);
+      for (let i = 0; i < 46; i++) {
+        const x = -58 + hash01(i * 3 + 1) * 112, y = -78 + hash01(i * 5 + 2) * 70;
+        g.strokeStyle = i % 3 ? 'rgba(190,135,25,0.55)' : 'rgba(255,232,150,0.75)'; g.lineWidth = 2;
+        g.beginPath(); g.moveTo(x, y); g.lineTo(x + 7 + hash01(i + 50) * 8, y + (hash01(i + 90) - 0.5) * 4); g.stroke();
+      }
+      for (const sx of [-32, 32]) { rr(g, sx - 4, -84, 8, 84, 2); g.fillStyle = '#8a5a1c'; g.fill(); }
+      g.strokeStyle = O; g.lineWidth = 2.5; g.beginPath(); g.moveTo(-62, -70); g.lineTo(-78, -80); g.moveTo(62, -20); g.lineTo(79, -14); g.moveTo(-58, -10); g.lineTo(-74, -2); g.stroke();
+    });
+  }
+  // the roasting oven, on casters so it can be rolled out onto the road
+  return sprite('oven', 170, 196, (g) => {
+    const O = '#0f1219';
+    rr(g, 36, -188, 22, 52, 3); paint(g, '#232835', O, 3);
+    rr(g, -76, -150, 152, 136, 12); paint(g, '#2f3545', O, 3.5);
+    rr(g, -84, -158, 168, 16, 6); paint(g, '#4a5368', O, 3);
+    for (const knob of [[-52, '#e2543c'], [-26, '#f2e6cf'], [0, '#f2e6cf']]) { g.beginPath(); g.arc(knob[0], -166, 7, 0, TAU); paint(g, knob[1], O, 2.5); }
+    rr(g, -46, -142, 92, 9, 4.5); paint(g, '#c9d1de', O, 2);
+    rr(g, -58, -126, 116, 96, 10); paint(g, '#171b25', '#566079', 3);
+    rr(g, -50, -118, 100, 80, 8); g.fillStyle = '#5a1608'; g.fill();
+    for (const wx of [-52, 52]) { g.beginPath(); g.arc(wx, -13, 13, 0, TAU); paint(g, '#1b1f29', O, 3); g.beginPath(); g.arc(wx, -13, 5, 0, TAU); g.fillStyle = '#e2543c'; g.fill(); }
+  });
+}
+function knifeSprite() {
+  return sprite('knife', 154, 44, (g) => {
+    const O = '#1c2430';
+    g.translate(0, -22);                 // a knife turns about its middle, not its end
+    g.beginPath(); g.moveTo(-72, -1); g.quadraticCurveTo(-30, -16, 26, -15); g.lineTo(36, 12); g.quadraticCurveTo(-20, 15, -72, -1); g.closePath();
+    const metal = g.createLinearGradient(0, -16, 0, 16);
+    metal.addColorStop(0, '#f4f8fb'); metal.addColorStop(0.5, '#c3ced8'); metal.addColorStop(1, '#8e9cab');
+    paint(g, metal, O, 2.5);
+    g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = 3; g.lineCap = 'round';
+    g.beginPath(); g.moveTo(-50, -7); g.quadraticCurveTo(-20, -11, 20, -10); g.stroke();
+    rr(g, 30, -15, 10, 29, 3); paint(g, '#5b6673', O, 2);
+    rr(g, 38, -12, 38, 23, 9); paint(g, '#3a2416', O, 2.5);
+    for (const rx of [48, 58, 68]) { g.beginPath(); g.arc(rx, -0.5, 2.6, 0, TAU); g.fillStyle = '#dfe6ec'; g.fill(); }
+  });
+}
+function cornSprite() {
+  return sprite('corn', 60, 84, (g) => {
+    const O = '#6b4a06';
+    g.translate(0, -42);
+    g.beginPath(); g.moveTo(-2, 30); g.quadraticCurveTo(-30, 22, -20, -6); g.quadraticCurveTo(-8, 10, -2, 30); g.closePath(); paint(g, '#5fb036', '#2f6b1a', 2.5);
+    g.beginPath(); g.moveTo(2, 30); g.quadraticCurveTo(30, 22, 20, -6); g.quadraticCurveTo(8, 10, 2, 30); g.closePath(); paint(g, '#74c545', '#2f6b1a', 2.5);
+    g.save();
+    g.rotate(0.16);
+    ell(g, 0, -4, 14.5, 24);
+    const gold = g.createLinearGradient(-14, 0, 14, 0);
+    gold.addColorStop(0, '#f0a81c'); gold.addColorStop(0.5, '#ffe24a'); gold.addColorStop(1, '#f0a81c');
+    paint(g, gold, O, 2.5);
+    g.strokeStyle = 'rgba(190,120,10,0.55)'; g.lineWidth = 1.6; g.beginPath();
+    for (let y = -22; y <= 14; y += 8) { g.moveTo(-12, y); g.quadraticCurveTo(0, y + 3, 12, y); }
+    for (const x of [-7, 0, 7]) { g.moveTo(x, -26); g.lineTo(x, 18); }
+    g.stroke();
+    g.restore();
+  });
+}
+/** A roasting oven with its fire lit and steam on the chimney. x, y: bottom middle; s: scale. */
+function drawOven(x, y, s) {
+  ell(ctx, x, y + 3, 64 * s, 11 * s); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  const glow = ctx.createRadialGradient(x, y - 78 * s, 10, x, y - 78 * s, 160 * s);
+  glow.addColorStop(0, 'rgba(255,150,40,0.45)'); glow.addColorStop(1, 'rgba(255,150,40,0)');
+  ctx.fillStyle = glow; ctx.fillRect(x - 160 * s, y - 238 * s, 320 * s, 320 * s);
+  blit(obstacleSprite('oven'), x, y, s);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  rr(ctx, -50, -118, 100, 80, 8);
+  ctx.clip();
+  for (const layer of [[26, '#ff5a12'], [18, '#ffa422'], [10, '#ffe066']]) {
+    ctx.fillStyle = layer[1];
+    ctx.beginPath();
+    ctx.moveTo(-52, -38);
+    for (let i = 0; i <= 10; i++) {
+      const flicker = Math.sin(game.time * (9 + i * 0.7) + i * 1.9) * 5;
+      ctx.lineTo(-52 + i * 10.4, -38 - layer[0] - flicker - (i % 2) * 6);
+    }
+    ctx.lineTo(52, -38);
+    ctx.closePath();
+    ctx.fill();
+  }
+  rr(ctx, -44, -50, 88, 11, 5); ctx.fillStyle = '#3a1a0c'; ctx.fill();
+  ctx.restore();
+  for (let i = 0; i < 4; i++) {
+    const rise = (game.time * 0.42 + i * 0.25) % 1;
+    ctx.beginPath();
+    ctx.arc(x + (47 + Math.sin(rise * 6 + i) * 9) * s, y - (190 + rise * 96) * s, (7 + rise * 15) * s, 0, TAU);
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.6 * (1 - rise)).toFixed(3) + ')';
+    ctx.fill();
+  }
+}
+function drawObstacle(o, x) {
+  const y = LANE_Y[o.lane], s = LANE_SCALE[o.lane];
+  if (o.kind === 'oven') { drawOven(x, y, s); return; }
+  ell(ctx, x, y + 3, 64 * s, 11 * s); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  blit(obstacleSprite(o.kind), x, y, s);
+}
+function drawKnifeHazard(k, x) {
+  const s = LANE_SCALE[k.lane];
+  const cy = LANE_Y[k.lane] - 38 * s;
+  // a flashing warning on the edge it is about to fly in from
+  if (x > W - 40) {
+    poly(ctx, [[W - 70, cy - 26], [W - 70, cy + 26], [W - 118, cy]]); paint(ctx, Math.floor(game.time * 8) % 2 ? '#ffd23a' : '#ff4d3d', INK, 4);
+    label(ctx, '!', W - 86, cy + 1, 32, '#ffffff', { weight: 900, family: FONT_DISPLAY, outline: INK, lineWidth: 5 });
+  }
+  if (x > W + 80) return;
+  ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 3 * s; ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (const dy of [-9, 0, 9]) { ctx.moveTo(x + 76 * s, cy + dy * s); ctx.lineTo(x + (132 + Math.sin(game.time * 30 + dy) * 10) * s, cy + dy * s); }
+  ctx.stroke();
+  ctx.save();
+  ctx.translate(x, cy);
+  ctx.rotate(Math.sin(game.time * 13 + k.m) * 0.16);
+  ctx.drawImage(knifeSprite(), -77 * s, -22 * s, 154 * s, 44 * s);
+  ctx.restore();
+}
+function drawCornPickup(cob, x) {
+  const s = LANE_SCALE[cob.lane];
+  const y = LANE_Y[cob.lane] - cob.h * s - (8 + Math.sin(game.time * 4.5 + cob.seed) * 5) * s;
+  const glow = ctx.createRadialGradient(x, y, 4, x, y, 46 * s);
+  glow.addColorStop(0, 'rgba(255,226,90,0.75)'); glow.addColorStop(1, 'rgba(255,226,90,0)');
+  ctx.fillStyle = glow; ctx.fillRect(x - 46 * s, y - 46 * s, 92 * s, 92 * s);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.sin(game.time * 3 + cob.seed) * 0.14);
+  ctx.drawImage(cornSprite(), -30 * s, -42 * s, 60 * s, 84 * s);
+  ctx.restore();
+}
+
+// ---- the two of them
+function drawTurkeyActor(tx) {
+  const r = game.run, e = game.ending;
+  const s = laneScale(r.lanePos);
+  const groundY = laneGroundY(r.lanePos);
+  const feetY = groundY - r.y * s;
+  ell(ctx, tx, groundY + 3, (54 - r.y * 0.16) * s, (10 - r.y * 0.03) * s); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  const close = 1 - r.gap / GAP_MAX;
+  let mood = 'run';
+  if (e && e.kind === 'caught') mood = e.reason === 'hearts' ? 'dizzy' : 'scared';
+  else if (close > 0.74) mood = 'scared';
+  else if (r.stun > 0) mood = 'hurt';
+  const air = r.onGround ? 0 : 1;
+  drawTurkey(tx, feetY, s, {
+    phase: game.time * (r.onGround ? 15 : 4),
+    air,
+    flap: Math.sin(game.time * 22),
+    tilt: air ? clamp(-r.vy / 3200, -0.24, 0.2) : -0.06,
+    mood,
+    blink: r.blink > 0 && mood === 'run',
+    stretch: air ? (r.stretch > 0 ? 1.1 : 1) : (r.squash > 0 ? 0.86 : 1),
+    hidden: r.inv > 0 && Math.floor(game.time * 16) % 2 === 0,
+  });
+  if (mood === 'scared' && !air) label(ctx, '!', tx + 40 * s, feetY - 156 * s, 36 * s, '#ffdd55', { weight: 900, family: FONT_DISPLAY, outline: INK, lineWidth: 6 });
+}
+function drawFarmerActor(fx) {
+  const f = game.farmer, r = game.run, e = game.ending;
+  const s = laneScale(f.lane) * 0.9;
+  const y = laneGroundY(f.lane);
+  ell(ctx, fx, y + 3, 66 * s, 12 * s); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  const close = 1 - r.gap / GAP_MAX;
+  const pose = { phase: f.phase, reach: e && e.kind === 'caught' ? 1 : f.reach, angry: close > 0.5, shout: (e && e.kind === 'caught') || close > 0.82 };
+  drawFarmer(fx, y, s, pose, 'back');
+  drawFarmer(fx, y, s, pose, 'front');
+}
+/** The farmer with the turkey under his arm: the turkey sits between his far side and his near arm. */
+function drawCarriedTurkey(fx, lane) {
+  const y = laneGroundY(lane === undefined ? game.run.lanePos : lane);
+  const s = laneScale(lane === undefined ? game.run.lanePos : lane) * 0.9;
+  ell(ctx, fx + 12 * s, y + 3, 98 * s, 13 * s); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  const pose = { phase: 0, carry: 1, angry: 0.6, shout: true, reach: 0 };
+  drawFarmer(fx, y, s, pose, 'back');
+  drawTurkey(fx + 46 * s, y - 56 * s, s * 0.96, { phase: 0, mood: 'dizzy', kick: true, tilt: 0.14 });
+  drawFarmer(fx, y, s, pose, 'front');
+  speechBubble(fx + 120 * s, y - 302 * s, 'GOTCHA!', 30 * s);
+}
+
+/** Everything on the road, far lane first and left to right within a lane. */
+function drawActors() {
+  const r = game.run, e = game.ending;
+  if (game.mode === 'result') return;
+  const list = [];
+  const add = (lane, x, draw) => list.push({ lane, x, draw });
+  for (const o of game.obstacles) { const x = hazardX(o.m); if (x > -220 && x < W + 260) add(o.lane, x, () => drawObstacle(o, x)); }
+  for (const k of game.knives) { const x = hazardX(k.m); if (x > -220 && x < W + 260) add(k.lane, x, () => drawKnifeHazard(k, x)); }
+  for (const c of game.corn) { if (c.taken) continue; const x = hazardX(c.m); if (x > -120 && x < W + 140) add(c.lane, x, () => drawCornPickup(c, x)); }
+  const fx = farmerScreenX();
+  const tx = turkeyScreenX();
+  if (e && e.kind === 'caught' && e.grab >= 1) add(r.lanePos, fx, () => drawCarriedTurkey(fx));
+  else {
+    if (fx > -320) add(game.farmer.lane, fx, () => drawFarmerActor(fx));
+    if (tx < W + 240) add(r.lanePos, tx, () => drawTurkeyActor(tx));
+  }
+  list.sort((a, b) => a.lane - b.lane || a.x - b.x);
+  for (const item of list) item.draw();
+}
+
+// ---- what is drawn over everything
+function drawLeaves() {
+  for (const leaf of game.leaves) {
+    ctx.save();
+    ctx.translate(leaf.x, leaf.y);
+    ctx.rotate(leaf.turn);
+    ctx.beginPath(); ctx.moveTo(-leaf.size, 0); ctx.quadraticCurveTo(0, -leaf.size * 0.8, leaf.size, 0); ctx.quadraticCurveTo(0, leaf.size * 0.8, -leaf.size, 0);
+    ctx.fillStyle = leaf.color; ctx.fill();
+    ctx.strokeStyle = 'rgba(90,40,10,0.45)'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(-leaf.size, 0); ctx.lineTo(leaf.size, 0); ctx.stroke();
+    ctx.restore();
+  }
+}
+function drawForeground() {
+  const edge = ctx.createRadialGradient(W / 2, H / 2, H * 0.45, W / 2, H / 2, H * 0.98);
+  edge.addColorStop(0, 'rgba(40,20,5,0)'); edge.addColorStop(1, 'rgba(40,20,5,0.3)');
+  ctx.fillStyle = edge; ctx.fillRect(0, 0, W, H);
+  // streaks of speed when the road races by
+  const fast = game.mode === 'ending' ? game.ending.speed : game.run ? game.run.speed : 0;
+  if (fast > 760) {
+    ctx.strokeStyle = 'rgba(255,255,255,' + Math.min(0.4, (fast - 760) / 1800).toFixed(3) + ')'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (let i = 0; i < 9; i++) {
+      const y = 150 + hash01(i * 17 + 3) * 540;
+      const x = ((game.time * fast * 0.9 + hash01(i * 5 + 1) * 3000) % (W + 400)) - 300;
+      ctx.moveTo(x, y); ctx.lineTo(x + 120 + hash01(i) * 160, y);
+    }
+    ctx.stroke();
+  }
+  drawLeaves();
+}
+
+// ---- the screens
+function drawTitleActors() {
+  const t = game.time;
+  blit(pumpkinSprite(), 296, 704, 1.5);
+  blit(pumpkinSprite(), 352, 708, 1.05);
+  blit(pumpkinSprite(), 986, 708, 1.25);
+  ell(ctx, 150, 692, 100, 17); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  ell(ctx, 1128, 692, 96, 17); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+  const pose = { phase: t * 9.5, reach: 0.72 + 0.28 * Math.sin(t * 2.4), angry: 0.7, shout: Math.sin(t * 2.4) > 0.55 };
+  drawFarmer(150, 690, 1.55, pose, 'back');
+  drawFarmer(150, 690, 1.55, pose, 'front');
+  drawTurkey(1128, 690, 1.55, { phase: t * 12.5, flap: Math.sin(t * 3), mood: 'scared' });
+}
+function drawTitleScreen() {
+  const t = game.time;
+  const bob = Math.sin(t * 1.6) * 4;
+  const gold = ctx.createLinearGradient(0, 52 + bob, 0, 192 + bob);
+  gold.addColorStop(0, '#fffbe6'); gold.addColorStop(0.55, '#ffd75a'); gold.addColorStop(1, '#f59a1f');
+  label(ctx, 'TURKEY', W / 2, 122 + bob, 150, gold, { weight: 900, family: FONT_DISPLAY, outline: '#5a2410', lineWidth: 18, shadow: 'rgba(40,16,4,0.4)' });
+  ribbon(226, 190, 828, 74, 'ON THE LOOSE!', 62);
+  label(ctx, 'Outrun the farmer. Do not be Thanksgiving dinner.', W / 2, 302, 28, '#ffffff', { weight: 700, outline: '#5a2410', lineWidth: 7, maxW: 1100 });
+
+  rr(ctx, 24, 26, 236, 56, 28); ctx.fillStyle = 'rgba(52,30,12,0.8)'; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,214,150,0.55)'; ctx.stroke();
+  label(ctx, 'BEST', 56, 54, 18, '#ffd98a', { align: 'left' });
+  label(ctx, String(game.best), 228, 55, 30, '#fff7e6', { align: 'right', weight: 900, family: FONT_DISPLAY });
+
+  // the way in: a button that breathes a little
+  const breath = 1 + Math.sin(t * 3.4) * 0.02;
+  ctx.save();
+  ctx.translate(W / 2, 446); ctx.scale(breath, breath); ctx.translate(-W / 2, -446);
+  drawButton('start', 470, 398, 340, 96, 'START', 54, true);
+  ctx.restore();
+  label(ctx, 'or press ENTER', W / 2, 534, 22, '#fff3d6', { weight: 700, outline: 'rgba(40,16,4,0.85)', lineWidth: 5 });
+
+  rr(ctx, 392, 568, 496, 96, 22); ctx.fillStyle = 'rgba(52,30,12,0.8)'; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,214,150,0.55)'; ctx.stroke();
+  keyRow(598, [['key', '', 'up'], ['key', '', 'down'], ['text', 'switch lane'], ['key', 'SPACE'], ['text', 'jump']]);
+  keyRow(638, [['key', '', 'mouse'], ['text', 'steer, click to jump'], ['key', 'P'], ['text', 'pause']]);
+  label(ctx, 'Golden corn +10   ·   clean dodge +5   ·   3 hearts   ·   the road grows harder to the woods', W / 2, 696, 17, '#fff3d6', { weight: 700, outline: 'rgba(40,16,4,0.85)', lineWidth: 4, maxW: 1000 });
+}
+function drawPauseScreen() {
+  ctx.fillStyle = 'rgba(20,10,5,0.62)'; ctx.fillRect(0, 0, W, H);
+  rr(ctx, 388, 166, 520, 416, 30); ctx.fillStyle = 'rgba(20,8,2,0.45)'; ctx.fill();
+  rr(ctx, 380, 152, 520, 416, 30); ctx.fillStyle = 'rgba(255,241,214,0.97)'; ctx.fill(); ctx.lineWidth = 6; ctx.strokeStyle = '#5a2c12'; ctx.stroke();
+  label(ctx, 'PAUSED', W / 2, 226, 84, '#5a2c12', { weight: 900, family: FONT_DISPLAY });
+  drawButton('resume', 450, 290, 380, 76, 'RESUME', 36, true);
+  drawButton('restart', 450, 392, 180, 60, 'RESTART', 24, false);
+  drawButton('quit', 650, 392, 180, 60, 'TITLE', 24, false);
+  label(ctx, 'P or ESC resumes   ·   M mutes', W / 2, 508, 19, '#8a5a3a');
+}
+/** How the run ended, played out beside the results: carried home, or safe in the trees. */
+function drawTableau() {
+  const res = game.result, t = res.t;
+  if (res.kind === 'caught') {
+    drawCarriedTurkey(120, 2);
+    drawOven(1196, 676, 1);
+  } else {
+    const hop = Math.abs(Math.sin(t * 5.2)) * 36;
+    ell(ctx, 1130, 672, 70 - hop * 0.4, 12 - hop * 0.08); ctx.fillStyle = 'rgba(30,50,10,0.28)'; ctx.fill();
+    drawTurkey(1130, 670 - hop, 1.32, { phase: t * 9, air: 1, flap: Math.sin(t * 14), mood: 'happy', tilt: -0.05 });
+    for (let i = 0; i < 3; i++) {       // three stars turn over the turkey's head
+      const a = t * 3 + (i * TAU) / 3;
+      label(ctx, '*', 1130 + Math.cos(a) * 46, 470 + Math.sin(a) * 12, 30, '#ffe066', { weight: 900, outline: '#b07a10', lineWidth: 4 });
+    }
+  }
+}
+function drawResultScreen() {
+  const res = game.result, r = game.run, t = res.t;
+  ctx.fillStyle = res.kind === 'caught' ? 'rgba(70,8,4,0.5)' : 'rgba(24,40,60,0.36)';
+  ctx.fillRect(0, 0, W, H);
+  drawTableau();
+
+  // the verdict, popped in over the scene
+  const k = pop(Math.min(1, t / 0.5));
+  ctx.save();
+  ctx.translate(W / 2, 128); ctx.rotate(Math.sin(t * 3.1) * 0.018); ctx.scale(k, k);
+  if (res.kind === 'caught') {
+    const red = ctx.createLinearGradient(0, -60, 0, 60); red.addColorStop(0, '#ffb199'); red.addColorStop(1, '#ff4d3d');
+    label(ctx, 'CAUGHT!', 0, 0, 136, red, { weight: 900, family: FONT_DISPLAY, outline: '#3a0c06', lineWidth: 16, shadow: 'rgba(20,4,2,0.5)' });
+  } else {
+    const gold = ctx.createLinearGradient(0, -60, 0, 60); gold.addColorStop(0, '#fffbe0'); gold.addColorStop(1, '#ffc63d');
+    label(ctx, 'ESCAPED!', 0, 0, 128, gold, { weight: 900, family: FONT_DISPLAY, outline: '#1f4a2a', lineWidth: 16, shadow: 'rgba(10,20,10,0.5)' });
+  }
+  ctx.restore();
+
+  // the card: how the run went, and the way back in
+  const px = 320, py = 216, pw = 640, ph = 424;
+  ctx.save();
+  ctx.translate(0, (1 - smooth(Math.min(1, t / 0.45))) * 50);
+  ctx.globalAlpha = Math.min(1, t / 0.3);
+  rr(ctx, px + 8, py + 14, pw, ph, 30); ctx.fillStyle = 'rgba(20,8,2,0.45)'; ctx.fill();
+  rr(ctx, px, py, pw, ph, 30); ctx.fillStyle = 'rgba(255,241,214,0.97)'; ctx.fill(); ctx.lineWidth = 6; ctx.strokeStyle = '#5a2c12'; ctx.stroke();
+  const line = res.kind === 'caught'
+    ? (res.reason === 'hearts' ? 'Out of hearts! The farmer caught up with a bumpy bird.' : "The farmer grabbed you. Tonight's special: roast turkey.")
+    : 'You ran ' + GOAL_M + ' m to the woods. No turkey dinner this Thanksgiving!';
+  label(ctx, line, W / 2, py + 44, 23, '#5a2c12', { weight: 700, maxW: pw - 64 });
+  const stats = [['SCORE', String(r.score)], ['DISTANCE', Math.floor(r.dist) + ' m'], ['GOLDEN CORN', 'x ' + r.corn], ['BEST', String(game.best)]];
+  stats.forEach((cell, i) => {
+    const cx = px + 32 + (i % 2) * 292, cy = py + 78 + Math.floor(i / 2) * 98;
+    rr(ctx, cx, cy, 284, 86, 18); ctx.fillStyle = 'rgba(90,44,18,0.09)'; ctx.fill();
+    label(ctx, cell[0], cx + 142, cy + 24, 15, '#8a5a3a');
+    label(ctx, cell[1], cx + 142, cy + 58, 40, '#3a2010', { weight: 900, family: FONT_DISPLAY, maxW: 250 });
+  });
+  if (r.newBest) {
+    ctx.save();
+    ctx.translate(px + pw - 92, py + 26); ctx.rotate(0.14);
+    rr(ctx, -96, -22, 192, 44, 10); paint(ctx, '#e2551f', '#7a2a10', 4);
+    label(ctx, 'NEW BEST!', 0, 1, 24, '#fff6e3', { weight: 900, family: FONT_DISPLAY });
+    ctx.restore();
+  }
+  drawButton('again', 450, py + 292, 380, 82, 'PLAY AGAIN', 36, true);
+  label(ctx, 'ENTER or SPACE to run again', W / 2, py + 402, 17, '#8a5a3a');
+  ctx.restore();
+}
+
+// ------------------------------------------------------------------ 11. render
+/** One frame: the world, shaken when hit; over it the foreground, the HUD and whichever screen is up. */
+function render() {
+  ui.buttons.length = 0;
+  ctx.setTransform(view.scale, 0, 0, view.scale, 0, 0);
+  const r = game.run;
+  const title = game.mode === 'title';
+  ctx.save();
+  if (game.shake > 0) ctx.translate(Math.sin(game.time * 71) * 20 * game.shake, Math.cos(game.time * 63) * 14 * game.shake);
+  drawBackground((title ? game.titleScroll : r.dist * PXM) + game.extraScroll);
+  drawLanes(title ? 1 : r.lanePos);
+  if (title) drawTitleActors(); else drawActors();
+  drawParticles();
+  drawPopups();
+  ctx.restore();
+  drawForeground();
+  if (title) {
+    drawTitleScreen();
+  } else {
+    drawHud();
+    drawBanner();
+    drawDanger();
+    if (game.mode === 'paused') drawPauseScreen();
+    if (game.mode === 'result') drawResultScreen();
+  }
+  drawMuteButton();
+  if (game.hurt > 0) { ctx.fillStyle = 'rgba(215,38,44,' + (game.hurt * 0.4).toFixed(3) + ')'; ctx.fillRect(0, 0, W, H); }
+}
+
+// ------------------------------------------------------------------ 12. input
+/** Up or down: one lane over. The far lane and the near lane are the ends. */
+function onLaneKey(dir) {
+  if (game.mode !== 'playing') return;
+  const r = game.run;
+  const lane = clamp(r.lane + dir, 0, 2);
+  if (lane === r.lane) return;
+  r.lane = lane;
+  emit('dust', TURKEY_X - 10, laneGroundY(r.lanePos), 3, { speed: 60, vy: -30, life: 0.35, size: 6 });
+  Sound.whoosh();
+}
+function jump() {
+  const r = game.run;
+  if (game.mode !== 'playing' || !r.onGround) return;
+  r.onGround = false; r.vy = JUMP_SPEED; r.stretch = 0.14;
+  emit('dust', TURKEY_X, laneGroundY(r.lanePos), 4, { speed: 80, life: 0.35, size: 7 });
+  Sound.jump();
+}
+/** Space, Enter or a click, by screen: start, jump, go on, or run again. */
+function onPrimary() {
+  if (game.mode === 'title') startRun();
+  else if (game.mode === 'playing') jump();
+  else if (game.mode === 'paused') resumeGame();
+  else if (game.mode === 'result' && game.result.t > 0.9) startRun();
+}
+function togglePause() {
+  if (game.mode === 'playing') pauseGame();
+  else if (game.mode === 'paused') resumeGame();
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'Space') e.preventDefault();   // the page never scrolls
+  Sound.unlock();
+  if (e.repeat) return;
+  if (e.code === 'ArrowUp' || e.code === 'KeyW') onLaneKey(-1);
+  else if (e.code === 'ArrowDown' || e.code === 'KeyS') onLaneKey(1);
+  else if (e.code === 'Space' || e.code === 'Enter') onPrimary();
+  else if (e.code === 'KeyP' || e.code === 'Escape') togglePause();
+  else if (e.code === 'KeyM') Sound.toggleMuted();
+});
+window.addEventListener('blur', () => { if (game.mode === 'playing') pauseGame(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && game.mode === 'playing') pauseGame(); });
+
+/** The pointer, in the game's own coordinates. */
+const pointer = { x: -1, y: -1, seen: false, swipe: 0 };
+function pointerPos(e) {
+  const box = canvas.getBoundingClientRect();
+  return { x: ((e.clientX - box.left) / box.width) * W, y: ((e.clientY - box.top) / box.height) * H };
+}
+canvas.addEventListener('pointermove', (e) => {
+  const p = pointerPos(e);
+  const dy = pointer.seen ? p.y - pointer.y : 0;
+  pointer.x = p.x; pointer.y = p.y; pointer.seen = true;
+  ui.hover = buttonAt(p.x, p.y);
+  canvas.style.cursor = ui.hover ? 'pointer' : 'default';
+  // a flick down or up of the mouse, or of a finger on a screen, switches lanes like the arrow keys
+  if (game.mode === 'playing' && !ui.hover) {
+    pointer.swipe += dy;
+    if (Math.abs(pointer.swipe) > 28) { onLaneKey(pointer.swipe < 0 ? -1 : 1); pointer.swipe = 0; }
+  } else {
+    pointer.swipe = 0;
+  }
+});
+canvas.addEventListener('pointerdown', (e) => {
+  Sound.unlock();
+  const p = pointerPos(e);
+  pointer.x = p.x; pointer.y = p.y; pointer.seen = true;
+  const id = buttonAt(p.x, p.y);
+  if (id) { ui.pressed = id; pressButton(id); return; }
+  if (e.button !== 0) return;
+  if (game.mode === 'title') startRun();
+  else if (game.mode === 'playing') jump();
+  else if (game.mode === 'result' && game.result.t > 0.9) startRun();
+});
+window.addEventListener('pointerup', () => { ui.pressed = null; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ------------------------------------------------------------------ 13. loop and the window.TurkeyGame hook
+const STEP = 1 / 120;               // the simulation runs in fixed steps, so a run replays the same
+let lastTime = 0, backlog = 0, auto = true;
+function frame(now) {
+  if (!lastTime) lastTime = now;
+  const elapsed = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
+  lastTime = now;
+  if (auto) {
+    backlog += elapsed;
+    while (backlog >= STEP) { update(STEP); backlog -= STEP; }
+  }
+  render();
+  window.requestAnimationFrame(frame);
+}
+
+/**
+ * window.TurkeyGame: a way to drive the game from a script, for testing and for taking screenshots.
+ * Everything it does is something a player could do with the keys and the mouse, a run's whole
+ * length in a few calls:
+ *   start(seed)      begins a run at once (the same seed lays out the same road)
+ *   warp(metres)     moves the run on to a distance along the road, the road ahead laid out afresh
+ *   caught(reason)   ends the run in the farmer's arms: 'farmer' (default) or 'hearts'
+ *   escaped()        ends the run in the woods
+ *   skip()           cuts an ending short and brings its results up at once
+ *   realtime(false)  stops the clock; step(seconds) then moves the game on by exactly that long
+ *   pause(), resume(), toTitle(), setMuted(true | false)
+ *   state()          a plain summary of where the game is: mode, score, distance, lives, the gap...
+ */
+const api = {
+  version: '1.0.0',
+  start(seed) { startRun(seed); return this.state(); },
+  warp(metres) {
+    if (game.mode !== 'playing') startRun();
+    const r = game.run;
+    r.dist = clamp(Number(metres) || 0, 0, GOAL_M - 25);
+    r.nextAt = r.dist + 30;
+    game.obstacles = []; game.knives = []; game.corn = [];
+    return this.state();
+  },
+  caught(reason) { if (game.mode === 'playing') beginEnding('caught', reason === 'hearts' ? 'hearts' : 'farmer'); return this.state(); },
+  escaped() { if (game.mode === 'playing') beginEnding('escaped', 'distance'); return this.state(); },
+  skip() {
+    if (game.mode === 'ending') { game.mode = 'result'; game.result = { kind: game.ending.kind, reason: game.ending.reason, t: 0 }; }
+    return this.state();
+  },
+  realtime(on) { auto = !!on; backlog = 0; return auto; },
+  step(seconds) {
+    const count = Math.max(0, Math.min(60000, Math.round((Number(seconds) || 0) / STEP)));
+    for (let i = 0; i < count; i++) update(STEP);
+    return this.state();
+  },
+  pause() { pauseGame(); return game.mode; },
+  resume() { resumeGame(); return game.mode; },
+  toTitle() { toTitle(); return game.mode; },
+  setMuted(on) { Sound.setMuted(on); return Sound.isMuted(); },
+  state() {
+    const r = game.run;
+    const out = {
+      mode: game.mode,
+      time: Math.round(game.time * 100) / 100,
+      muted: Sound.isMuted(),
+      best: game.best,
+      score: 0, distance: 0, lives: 0, gap: 0, lane: -1, airborne: false, jumpHeight: 0,
+      corn: 0, dodges: 0, combo: 0, zone: null, farmerX: null, speed: 0,
+      ending: null, result: null, newBest: false,
+      hazards: [],
+    };
+    if (r) {
+      out.score = r.score; out.distance = Math.floor(r.dist); out.lives = r.lives;
+      out.gap = Math.round(r.gap * 10) / 10; out.lane = r.lane; out.airborne = !r.onGround; out.jumpHeight = Math.round(r.y);
+      out.corn = r.corn; out.dodges = r.dodges; out.combo = r.combo; out.zone = ZONES[zoneAt(r.dist)].name;
+      out.farmerX = Math.round(farmerScreenX()); out.speed = Math.round(r.speed); out.newBest = r.newBest;
+      out.ending = game.ending ? game.ending.kind + ':' + game.ending.reason : null;
+      out.result = game.result ? game.result.kind + ':' + game.result.reason : null;
+      const seen = game.obstacles.concat(game.knives);
+      for (const h of seen) {
+        const x = hazardX(h.m);
+        if (x > -100 && x < W + 140) out.hazards.push({ kind: h.kind || 'knife', lane: h.lane, x: Math.round(x) });
+      }
+    }
+    return out;
+  },
+};
+window.TurkeyGame = Object.freeze(api);
+
+loadBest();
+resetLeaves();
+resize();
+window.addEventListener('resize', resize);
+window.requestAnimationFrame(frame);
+announce('Turkey on the Loose. Press Enter or click to start.');
+</script>
+</body>
+</html>
