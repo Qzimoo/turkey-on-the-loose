@@ -1,0 +1,4 @@
+# The hand-in main.ts writes locally (copies of game/ and screenshots/ plus dossier.json).
+# The grader builds it itself from the repository, so it is never committed.
+out/
+node_modules/
